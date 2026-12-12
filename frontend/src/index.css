@@ -1,0 +1,292 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root,
+  [data-theme="ocean-light"] {
+    --background: 248 250 252;
+    --foreground: 15 23 42;
+    --app-bg: #f8fafc;
+    --surface-bg: #ffffff;
+    --surface-muted: #f1f5f9;
+    --surface-border: #e2e8f0;
+    --sidebar-bg: #ffffff;
+    --color-primary-50: 239 246 255;
+    --color-primary-100: 219 234 254;
+    --color-primary-200: 191 219 254;
+    --color-primary-300: 147 197 253;
+    --color-primary-400: 96 165 250;
+    --color-primary-500: 59 130 246;
+    --color-primary-600: 37 99 235;
+    --color-primary-700: 29 78 216;
+    --color-primary-800: 30 64 175;
+    --color-primary-900: 30 58 138;
+  }
+
+  [data-theme="indigo-day"] {
+    --background: 245 246 255;
+    --foreground: 17 24 39;
+    --app-bg: #f4f5ff;
+    --surface-bg: #ffffff;
+    --surface-muted: #eef0ff;
+    --surface-border: #dde1f8;
+    --sidebar-bg: #fafbff;
+    --color-primary-50: 238 242 255;
+    --color-primary-100: 224 231 255;
+    --color-primary-200: 199 210 254;
+    --color-primary-300: 165 180 252;
+    --color-primary-400: 129 140 248;
+    --color-primary-500: 99 102 241;
+    --color-primary-600: 79 70 229;
+    --color-primary-700: 67 56 202;
+    --color-primary-800: 55 48 163;
+    --color-primary-900: 49 46 129;
+  }
+
+  [data-theme="emerald-light"] {
+    --background: 242 250 246;
+    --foreground: 17 24 39;
+    --app-bg: #f2faf6;
+    --surface-bg: #ffffff;
+    --surface-muted: #e6f5ed;
+    --surface-border: #d1e7db;
+    --sidebar-bg: #f8fcfa;
+    --color-primary-50: 236 253 245;
+    --color-primary-100: 209 250 229;
+    --color-primary-200: 167 243 208;
+    --color-primary-300: 110 231 183;
+    --color-primary-400: 52 211 153;
+    --color-primary-500: 16 185 129;
+    --color-primary-600: 5 150 105;
+    --color-primary-700: 4 120 87;
+    --color-primary-800: 6 95 70;
+    --color-primary-900: 6 78 59;
+  }
+
+  [data-theme="warm-sand"] {
+    --background: 252 249 244;
+    --foreground: 28 25 23;
+    --app-bg: #fbf7f0;
+    --surface-bg: #ffffff;
+    --surface-muted: #f5ede1;
+    --surface-border: #e7dccb;
+    --sidebar-bg: #fdfaf5;
+    --color-primary-50: 255 247 237;
+    --color-primary-100: 255 237 213;
+    --color-primary-200: 254 215 170;
+    --color-primary-300: 253 186 116;
+    --color-primary-400: 251 146 60;
+    --color-primary-500: 249 115 22;
+    --color-primary-600: 234 88 12;
+    --color-primary-700: 194 65 12;
+    --color-primary-800: 154 52 18;
+    --color-primary-900: 124 45 18;
+  }
+
+  .dark,
+  [data-theme="midnight-dark"] {
+    --background: 15 23 42;
+    --foreground: 248 250 252;
+    --app-bg: #0f172a;
+    --surface-bg: #1e293b;
+    --surface-muted: #0f172a;
+    --surface-border: #334155;
+    --sidebar-bg: #111827;
+    --color-primary-50: 239 246 255;
+    --color-primary-100: 219 234 254;
+    --color-primary-200: 191 219 254;
+    --color-primary-300: 147 197 253;
+    --color-primary-400: 96 165 250;
+    --color-primary-500: 59 130 246;
+    --color-primary-600: 37 99 235;
+    --color-primary-700: 29 78 216;
+    --color-primary-800: 30 64 175;
+    --color-primary-900: 30 58 138;
+  }
+
+  [data-theme="cyber-neon"] {
+    --background: 7 11 20;
+    --foreground: 240 249 255;
+    --app-bg: #070b14;
+    --surface-bg: #0f1628;
+    --surface-muted: #090e1a;
+    --surface-border: #1e2d4d;
+    --sidebar-bg: #0b1120;
+    --color-primary-50: 236 254 255;
+    --color-primary-100: 207 250 254;
+    --color-primary-200: 165 243 252;
+    --color-primary-300: 103 232 249;
+    --color-primary-400: 34 211 238;
+    --color-primary-500: 6 182 212;
+    --color-primary-600: 8 145 178;
+    --color-primary-700: 14 116 144;
+    --color-primary-800: 21 94 117;
+    --color-primary-900: 22 78 99;
+  }
+
+  [data-theme="rog-crimson"] {
+    --background: 15 15 19;
+    --foreground: 248 250 252;
+    --app-bg: #0f0f13;
+    --surface-bg: #18181f;
+    --surface-muted: #111116;
+    --surface-border: #2e2429;
+    --sidebar-bg: #14141a;
+    --color-primary-50: 254 242 242;
+    --color-primary-100: 254 226 226;
+    --color-primary-200: 254 202 202;
+    --color-primary-300: 252 165 165;
+    --color-primary-400: 248 113 113;
+    --color-primary-500: 239 68 68;
+    --color-primary-600: 220 38 38;
+    --color-primary-700: 185 28 28;
+    --color-primary-800: 153 27 27;
+    --color-primary-900: 127 29 29;
+  }
+
+  [data-theme="emerald-matrix"] {
+    --background: 7 19 16;
+    --foreground: 236 253 245;
+    --app-bg: #071310;
+    --surface-bg: #0e201b;
+    --surface-muted: #091814;
+    --surface-border: #1b3b31;
+    --sidebar-bg: #0a1a16;
+    --color-primary-50: 236 253 245;
+    --color-primary-100: 209 250 229;
+    --color-primary-200: 167 243 208;
+    --color-primary-300: 110 231 183;
+    --color-primary-400: 52 211 153;
+    --color-primary-500: 16 185 129;
+    --color-primary-600: 5 150 105;
+    --color-primary-700: 4 120 87;
+    --color-primary-800: 6 95 70;
+    --color-primary-900: 6 78 59;
+  }
+
+  * {
+    border-color: var(--surface-border);
+  }
+
+  body {
+    background-color: var(--app-bg);
+    color: rgb(var(--foreground));
+    font-feature-settings: "rlig" 1, "calt" 1;
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
+/* Sync themed surfaces across cards, sidebar, and dark/light utility backgrounds */
+[data-theme] .app-shell-bg {
+  background-color: var(--app-bg);
+}
+
+[data-theme] .app-sidebar-bg {
+  background-color: var(--sidebar-bg);
+  border-color: var(--surface-border);
+}
+
+.dark .dark\:bg-gray-800,
+.dark .dark\:bg-slate-800 {
+  background-color: var(--surface-bg);
+}
+
+.dark .dark\:bg-gray-900,
+.dark .dark\:bg-slate-900 {
+  background-color: var(--app-bg);
+}
+
+.dark .dark\:border-gray-700,
+.dark .dark\:border-slate-700 {
+  border-color: var(--surface-border);
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center px-4 py-2 rounded-lg font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .btn-primary {
+    @apply btn bg-primary-600 text-white hover:bg-primary-700 focus:ring-primary-500;
+  }
+
+  .btn-secondary {
+    @apply btn bg-gray-100 text-gray-900 hover:bg-gray-200 focus:ring-gray-500 dark:bg-gray-800 dark:text-gray-100 dark:hover:bg-gray-700;
+  }
+
+  .btn-danger {
+    @apply btn bg-red-600 text-white hover:bg-red-700 focus:ring-red-500;
+  }
+
+  .btn-outline {
+    @apply btn border border-gray-300 bg-white text-gray-700 hover:bg-gray-50 focus:ring-gray-500 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700;
+  }
+
+  .input {
+    @apply w-full px-3 py-2 border border-gray-300 rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-primary-500 dark:bg-gray-800 dark:border-gray-600 dark:text-gray-100 dark:placeholder-gray-400;
+  }
+
+  .label {
+    @apply block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1;
+  }
+
+  .card {
+    background-color: var(--surface-bg);
+    border-color: var(--surface-border);
+    @apply rounded-xl shadow-sm border;
+  }
+
+  .card-header {
+    border-color: var(--surface-border);
+    @apply px-6 py-4 border-b;
+  }
+
+  .card-body {
+    @apply p-6;
+  }
+
+  .badge {
+    @apply inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium;
+  }
+
+  .badge-draft { @apply badge bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-300; }
+  .badge-finalized { @apply badge bg-primary-100 text-primary-800 dark:bg-primary-900/50 dark:text-primary-200; }
+  .badge-paid { @apply badge bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200; }
+  .badge-partial { @apply badge bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200; }
+  .badge-overdue { @apply badge bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200; }
+  .badge-cancelled { @apply badge bg-gray-100 text-gray-500 dark:bg-gray-700 dark:text-gray-400; }
+}
+
+@layer utilities {
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: theme('colors.gray.400') transparent;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    background-color: theme('colors.gray.400');
+    border-radius: 3px;
+  }
+
+  .dark .scrollbar-thin {
+    scrollbar-color: theme('colors.gray.600') transparent;
+  }
+
+  .dark .scrollbar-thin::-webkit-scrollbar-thumb {
+    background-color: theme('colors.gray.600');
+  }
+}

@@ -1,0 +1,33 @@
+﻿# Python & Virtual Environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.spec
+
+# Node & Electron Build Artifacts
+node_modules/
+frontend/dist/
+backend/build/
+backend/dist/
+desktop/dist/
+desktop/release/
+
+# Local Databases, Backups, Uploads & Secrets (NEVER commit)
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.env
+.env.*
+backend/backups/
+backend/uploads/
+backend/reports/
+desktop/resources/backend/dist/
+
+# IDE & OS files
+.idea/
+.vscode/
+.claude/
+.DS_Store
+Thumbs.db
