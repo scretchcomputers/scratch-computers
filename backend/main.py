@@ -5,13 +5,14 @@ import os
 import sqlite3
 import sys
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from config import get_runtime_dir, is_vercel_env, settings
 from database import SessionLocal, engine, init_db
-from models import BackupLog, BusinessSettings
+from models import AppSecurity, BackupLog, BusinessSettings
 from routers import (
     auth,
     catalog,
@@ -135,6 +136,39 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def enforce_app_lock_middleware(request: Request, call_next):
+    path = request.url.path
+    if (
+        request.method == "OPTIONS"
+        or not path.startswith("/api/v1/")
+        or path.startswith("/api/v1/auth/")
+        or path == "/api/v1/health"
+    ):
+        return await call_next(request)
+
+    db = SessionLocal()
+    try:
+        sec = db.query(AppSecurity).filter(AppSecurity.id == 1).first()
+        if sec and sec.lock_enabled:
+            token = request.headers.get("X-Session-Token") or request.query_params.get("token")
+            role = auth.verify_session_token(sec, token)
+            if not role:
+                return JSONResponse(status_code=401, content={"detail": "Application is locked. Please log in."})
+            # Restrict sensitive admin-only endpoints when logged in with Counter Staff PIN
+            if role == "staff" and (
+                path.startswith("/api/v1/settings/database")
+                or path.startswith("/api/v1/settings/cloud")
+                or (path == "/api/v1/settings" and request.method in ("PUT", "POST", "DELETE"))
+            ):
+                return JSONResponse(status_code=403, content={"detail": "Admin privileges required."})
+    finally:
+        db.close()
+
+    return await call_next(request)
+
 
 if os.path.isdir(UPLOADS_DIR):
     app.mount("/uploads", StaticFiles(directory=UPLOADS_DIR), name="uploads")

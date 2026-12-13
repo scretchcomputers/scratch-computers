@@ -14,6 +14,8 @@ import { useAuth } from '../contexts/AuthContext'
 import api from '../lib/api'
 import { formatCurrency } from '../lib/utils'
 
+type WarrantyUnit = 'months' | 'years'
+
 interface CatalogItem {
   id: number
   name: string
@@ -22,8 +24,11 @@ interface CatalogItem {
   unit: string
   purchase_price: number
   selling_price: number
+  purchase_gst_inclusive?: boolean
+  selling_gst_inclusive?: boolean
   gst_rate: number
   warranty_months: number
+  warranty_unit?: WarrantyUnit | string
   stock_qty: number
   low_stock_threshold: number
   is_active: boolean
@@ -76,6 +81,20 @@ interface InlineEditDraft {
   warranty_months: string
 }
 
+function normalizeWarrantyUnit(unit?: string): WarrantyUnit {
+  return (unit || 'months').toLowerCase() === 'years' ? 'years' : 'months'
+}
+
+function formatWarrantyDisplay(months?: number, unit?: string): string {
+  const m = Number(months || 0)
+  if (m <= 0) return '—'
+  if (normalizeWarrantyUnit(unit) === 'years') {
+    const yrs = Number((m / 12).toFixed(1))
+    return `${yrs}Y`
+  }
+  return `${m}M`
+}
+
 const emptyItem = {
   name: '',
   sku: '',
@@ -83,8 +102,11 @@ const emptyItem = {
   unit: 'PCS',
   purchase_price: 0,
   selling_price: 0,
+  purchase_gst_inclusive: false,
+  selling_gst_inclusive: false,
   gst_rate: 18,
-  warranty_months: 0,
+  warranty_value: 0,
+  warranty_unit: 'months' as WarrantyUnit,
   stock_qty: 0,
   low_stock_threshold: 5,
   description: '',
@@ -138,7 +160,6 @@ const CATEGORY_META: Array<{
   { key: 'OTHER', label: 'Other / Custom', badgeClass: 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300' },
 ]
 
-// Standard Code 39 encoding table (5 bars, 4 spaces per character)
 const CODE39_MAP: Record<string, string> = {
   '0': 'nnnwwnwnn', '1': 'wnnwnnnnw', '2': 'nnwwnnnnw', '3': 'wnwwnnnnn', '4': 'nnnwwnnnw',
   '5': 'wnnwwnnnn', '6': 'nnwwwnnnn', '7': 'nnnwnnwnw', '8': 'wnnwnnwnn', '9': 'nnwwnnwnn',
@@ -224,6 +245,15 @@ export function Products() {
   const [activeTab, setActiveTab] = useState<'products' | 'bundles'>('products')
   const [items, setItems] = useState<CatalogItem[]>([])
   const [bundles, setBundles] = useState<ProductBundle[]>([])
+  const [shopDefaults, setShopDefaults] = useState<{
+    default_purchase_gst_inclusive: boolean
+    default_selling_gst_inclusive: boolean
+    default_gst_rate: number
+  }>({
+    default_purchase_gst_inclusive: false,
+    default_selling_gst_inclusive: false,
+    default_gst_rate: 18,
+  })
   const [loading, setLoading] = useState(true)
 
   // Search, Filters, View & Sort
@@ -294,13 +324,21 @@ export function Products() {
   const fetchAll = async () => {
     try {
       setLoading(true)
-      const [catRes, bunRes] = await Promise.all([
+      const [catRes, bunRes, setRes] = await Promise.all([
         api.get('/catalog?limit=5000'),
         api.get('/catalog/bundles').catch(() => ({ data: { bundles: [] } })),
+        api.get('/settings').catch(() => ({ data: null })),
       ])
       const list: CatalogItem[] = Array.isArray(catRes.data) ? catRes.data : (catRes.data?.items || [])
       setItems(list)
       setBundles(bunRes.data?.bundles || [])
+      if (setRes.data) {
+        setShopDefaults({
+          default_purchase_gst_inclusive: Boolean(setRes.data.default_purchase_gst_inclusive),
+          default_selling_gst_inclusive: Boolean(setRes.data.default_selling_gst_inclusive),
+          default_gst_rate: Number(setRes.data.default_gst_rate ?? 18),
+        })
+      }
     } catch (err: any) {
       console.error('Failed to load catalog:', err)
     } finally {
@@ -542,11 +580,19 @@ export function Products() {
 
   const openAdd = () => {
     setEditingItem(null)
-    setFormData(emptyItem)
+    setFormData({
+      ...emptyItem,
+      purchase_gst_inclusive: shopDefaults.default_purchase_gst_inclusive,
+      selling_gst_inclusive: shopDefaults.default_selling_gst_inclusive,
+      gst_rate: shopDefaults.default_gst_rate,
+    })
     setShowModal(true)
   }
 
   const openEdit = (item: CatalogItem) => {
+    const wUnit = normalizeWarrantyUnit(item.warranty_unit)
+    const wMonths = Number(item.warranty_months || 0)
+    const wValue = wUnit === 'years' ? Number((wMonths / 12).toFixed(2)) : wMonths
     setEditingItem(item)
     setFormData({
       name: item.name,
@@ -555,8 +601,11 @@ export function Products() {
       unit: item.unit || 'PCS',
       purchase_price: item.purchase_price || 0,
       selling_price: item.selling_price || 0,
+      purchase_gst_inclusive: Boolean(item.purchase_gst_inclusive),
+      selling_gst_inclusive: Boolean(item.selling_gst_inclusive),
       gst_rate: item.gst_rate ?? 18,
-      warranty_months: item.warranty_months || 0,
+      warranty_value: wValue,
+      warranty_unit: wUnit,
       stock_qty: item.stock_qty || 0,
       low_stock_threshold: item.low_stock_threshold ?? 5,
       description: item.description || '',
@@ -568,14 +617,25 @@ export function Products() {
     e.preventDefault()
     try {
       setSaving(true)
+      const wUnit = normalizeWarrantyUnit(formData.warranty_unit)
+      const wVal = Math.max(0, Number(formData.warranty_value) || 0)
+      const wMonths = wUnit === 'years' ? Math.round(wVal * 12) : Math.round(wVal)
+
       const payload = {
-        ...formData,
+        name: formData.name,
+        sku: formData.sku,
+        hsn_sac: formData.hsn_sac,
+        unit: formData.unit,
         purchase_price: Number(formData.purchase_price) || 0,
         selling_price: Number(formData.selling_price) || 0,
+        purchase_gst_inclusive: Boolean(formData.purchase_gst_inclusive),
+        selling_gst_inclusive: Boolean(formData.selling_gst_inclusive),
         gst_rate: Number(formData.gst_rate ?? 18),
-        warranty_months: Math.max(0, Number(formData.warranty_months) || 0),
+        warranty_months: wMonths,
+        warranty_unit: wUnit,
         stock_qty: Number(formData.stock_qty) || 0,
         low_stock_threshold: Number(formData.low_stock_threshold ?? 5),
+        description: formData.description,
       }
       if (editingItem) {
         await api.put(`/catalog/${editingItem.id}`, payload)
@@ -689,10 +749,13 @@ export function Products() {
     ).slice(0, 150)
   }, [items, bundleSearch])
 
-  const modalBuy = Number(formData.purchase_price) || 0
-  const modalSell = Number(formData.selling_price) || 0
-  const modalProfit = modalSell - modalBuy
-  const modalMarginPct = modalSell > 0 ? (modalProfit / modalSell) * 100 : 0
+  const modalGst = Number(formData.gst_rate ?? 18)
+  const rawBuy = Number(formData.purchase_price) || 0
+  const rawSell = Number(formData.selling_price) || 0
+  const netBuy = formData.purchase_gst_inclusive && modalGst > 0 ? rawBuy / (1 + modalGst / 100) : rawBuy
+  const netSell = formData.selling_gst_inclusive && modalGst > 0 ? rawSell / (1 + modalGst / 100) : rawSell
+  const modalProfit = netSell - netBuy
+  const modalMarginPct = netSell > 0 ? (modalProfit / netSell) * 100 : 0
 
   if (loading) {
     return (
@@ -1068,6 +1131,7 @@ export function Products() {
                     const profit = (item.selling_price || 0) - (item.purchase_price || 0)
                     const marginPct = (item.selling_price || 0) > 0 ? (profit / item.selling_price) * 100 : 0
                     const isChecked = selectedIds.includes(item.id)
+                    const wLabel = formatWarrantyDisplay(item.warranty_months, item.warranty_unit)
 
                     return (
                       <div
@@ -1114,9 +1178,9 @@ export function Products() {
                           <div className="flex flex-wrap gap-2 text-[11px] text-gray-500 dark:text-gray-400">
                             <span>HSN: {item.hsn_sac || '—'}</span>
                             <span>• GST {item.gst_rate}%</span>
-                            {item.warranty_months > 0 && (
+                            {wLabel !== '—' && (
                               <span className="inline-flex items-center gap-0.5 text-indigo-600 dark:text-indigo-400 font-medium">
-                                • <ShieldCheck className="w-3 h-3" /> {item.warranty_months}M
+                                • <ShieldCheck className="w-3 h-3" /> {wLabel}
                               </span>
                             )}
                           </div>
@@ -1125,13 +1189,21 @@ export function Products() {
                         <div className="pt-3 border-t dark:border-gray-700 flex items-end justify-between gap-2">
                           <div>
                             <p className="text-base font-bold text-gray-900 dark:text-white">
-                              {item.selling_price > 0 ? formatCurrency(item.selling_price) : (
+                              {item.selling_price > 0 ? (
+                                <>
+                                  {formatCurrency(item.selling_price)}
+                                  {item.selling_gst_inclusive && (
+                                    <span className="ml-1 text-[10px] font-medium text-indigo-600 dark:text-indigo-400">Incl.</span>
+                                  )}
+                                </>
+                              ) : (
                                 <span className="text-amber-600 dark:text-amber-400 text-xs font-semibold">Price Not Set</span>
                               )}
                             </p>
                             {isAdmin && (
                               <p className="text-[11px] text-gray-500 dark:text-gray-400">
                                 Cost: {formatCurrency(item.purchase_price)}
+                                {item.purchase_gst_inclusive ? ' (Incl.)' : ''}
                                 {item.selling_price > 0 && (
                                   <span className={profit >= 0 ? ' text-emerald-600' : ' text-red-500'}>
                                     {' '}({marginPct.toFixed(1)}%)
@@ -1233,7 +1305,7 @@ export function Products() {
                                   onChange={(e) => updateInlineDraft(item, 'warranty_months', e.target.value)}
                                   className="input w-16 py-1 px-2 text-center text-xs"
                                 />
-                              ) : item.warranty_months > 0 ? `${item.warranty_months}M` : '—'}
+                              ) : formatWarrantyDisplay(item.warranty_months, item.warranty_unit)}
                             </td>
                             {isAdmin && (
                               <td className="py-3 px-3 text-right text-gray-600 dark:text-gray-300">
@@ -1246,7 +1318,14 @@ export function Products() {
                                     onChange={(e) => updateInlineDraft(item, 'purchase_price', e.target.value)}
                                     className="input w-24 py-1 px-2 text-right text-xs"
                                   />
-                                ) : formatCurrency(item.purchase_price)}
+                                ) : (
+                                  <div>
+                                    <span>{formatCurrency(item.purchase_price)}</span>
+                                    {item.purchase_gst_inclusive && (
+                                      <span className="block text-[10px] text-gray-400">Incl. GST</span>
+                                    )}
+                                  </div>
+                                )}
                               </td>
                             )}
                             <td className="py-3 px-3 text-right font-semibold text-gray-900 dark:text-white">
@@ -1259,7 +1338,14 @@ export function Products() {
                                   onChange={(e) => updateInlineDraft(item, 'selling_price', e.target.value)}
                                   className="input w-24 py-1 px-2 text-right text-xs font-semibold"
                                 />
-                              ) : item.selling_price > 0 ? formatCurrency(item.selling_price) : (
+                              ) : item.selling_price > 0 ? (
+                                <div>
+                                  <span>{formatCurrency(item.selling_price)}</span>
+                                  {item.selling_gst_inclusive && (
+                                    <span className="block text-[10px] font-normal text-indigo-600 dark:text-indigo-400">Incl. GST</span>
+                                  )}
+                                </div>
+                              ) : (
                                 <span className="text-xs text-amber-600 dark:text-amber-400">₹0.00</span>
                               )}
                             </td>
@@ -1377,7 +1463,7 @@ export function Products() {
                   </div>
                   <div className="pt-2 border-t dark:border-gray-700 space-y-1 text-sm">
                     <div className="flex justify-between font-bold">
-                      <span>Bundle Selling Subtotal (Excl. GST)</span>
+                      <span>Bundle Selling Subtotal</span>
                       <span className="text-indigo-600 dark:text-indigo-400">{formatCurrency(bundle.total_selling_price)}</span>
                     </div>
                     {isAdmin && (
@@ -1417,6 +1503,7 @@ export function Products() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-[60vh] overflow-y-auto print:max-h-none print:overflow-visible">
             {labelItems.map((item) => {
               const codeVal = item.sku || `ITEM-${item.id}`
+              const wLabel = formatWarrantyDisplay(item.warranty_months, item.warranty_unit)
               return (
                 <div
                   key={item.id}
@@ -1428,7 +1515,7 @@ export function Products() {
                     <span className="font-bold">{codeVal}</span>
                     <span>
                       {item.selling_price > 0 ? formatCurrency(item.selling_price) : 'MRP: ____'}
-                      {item.warranty_months > 0 ? ` • ${item.warranty_months}M War.` : ''}
+                      {wLabel !== '—' ? ` • ${wLabel} War.` : ''}
                     </span>
                   </div>
                 </div>
@@ -1585,34 +1672,74 @@ export function Products() {
               onChange={(e) => setFormData({ ...formData, gst_rate: Number(e.target.value) })}
               options={GST_OPTIONS}
             />
+
             {isAdmin && (
+              <div className="space-y-1">
+                <Input
+                  label="Purchase Price (₹)"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={formData.purchase_price}
+                  onChange={(e) => setFormData({ ...formData, purchase_price: e.target.value })}
+                />
+                <label className="inline-flex items-center gap-1.5 text-xs text-gray-600 dark:text-gray-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(formData.purchase_gst_inclusive)}
+                    onChange={(e) => setFormData({ ...formData, purchase_gst_inclusive: e.target.checked })}
+                    className="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                  />
+                  <span>GST already added in Purchase Price</span>
+                </label>
+              </div>
+            )}
+
+            <div className="space-y-1">
               <Input
-                label="Purchase Price (₹)"
+                label="Selling Price (₹) *"
                 type="number"
                 step="0.01"
                 min="0"
-                value={formData.purchase_price}
-                onChange={(e) => setFormData({ ...formData, purchase_price: e.target.value })}
+                required
+                value={formData.selling_price}
+                onChange={(e) => setFormData({ ...formData, selling_price: e.target.value })}
               />
-            )}
-            <Input
-              label="Selling Price (₹) *"
-              type="number"
-              step="0.01"
-              min="0"
-              required
-              value={formData.selling_price}
-              onChange={(e) => setFormData({ ...formData, selling_price: e.target.value })}
-            />
-            <Input
-              label="Default Warranty (Months)"
-              type="number"
-              step="1"
-              min="0"
-              value={formData.warranty_months}
-              onChange={(e) => setFormData({ ...formData, warranty_months: e.target.value })}
-              placeholder="e.g., 12, 36"
-            />
+              <label className="inline-flex items-center gap-1.5 text-xs text-indigo-600 dark:text-indigo-400 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={Boolean(formData.selling_gst_inclusive)}
+                  onChange={(e) => setFormData({ ...formData, selling_gst_inclusive: e.target.checked })}
+                  className="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                />
+                <span>GST already added in Selling Price</span>
+              </label>
+            </div>
+
+            {/* Warranty Value + Months/Years Picker */}
+            <div>
+              <label className="label">Default Warranty</label>
+              <div className="flex gap-2">
+                <input
+                  type="number"
+                  step={formData.warranty_unit === 'years' ? '0.5' : '1'}
+                  min="0"
+                  value={formData.warranty_value}
+                  onChange={(e) => setFormData({ ...formData, warranty_value: e.target.value })}
+                  placeholder="0"
+                  className="input w-24"
+                />
+                <select
+                  value={formData.warranty_unit}
+                  onChange={(e) => setFormData({ ...formData, warranty_unit: e.target.value as WarrantyUnit })}
+                  className="input flex-1"
+                >
+                  <option value="months">Months</option>
+                  <option value="years">Years</option>
+                </select>
+              </div>
+            </div>
+
             <Input
               label="Opening / Current Stock Qty"
               type="number"
@@ -1636,9 +1763,11 @@ export function Products() {
             />
           </div>
 
-          {isAdmin && modalSell > 0 && (
-            <div className="p-3 rounded-lg bg-gray-50 dark:bg-gray-900/50 border dark:border-gray-700 flex items-center justify-between text-xs">
-              <span className="text-gray-500">Live Margin Preview (Excl. GST):</span>
+          {isAdmin && rawSell > 0 && (
+            <div className="p-3 rounded-lg bg-gray-50 dark:bg-gray-900/50 border dark:border-gray-700 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-gray-500">
+                Net Excl. GST: Cost {formatCurrency(netBuy)} → Sell {formatCurrency(netSell)}
+              </span>
               <span className={`font-bold ${modalProfit >= 0 ? 'text-emerald-600' : 'text-red-500'}`}>
                 Profit {formatCurrency(modalProfit)} ({modalMarginPct.toFixed(1)}% margin)
               </span>

@@ -40,15 +40,31 @@ def get_runtime_dir(subdir: str) -> str:
 
 
 def get_database_url() -> str:
-    """Resolve Neon/Supabase/Vercel POSTGRES_URL or DATABASE_URL, else local SQLite/MySQL."""
-    cloud_url = (
-        os.environ.get("POSTGRES_URL")
-        or os.environ.get("POSTGRES_PRISMA_URL")
-        or os.environ.get("DATABASE_URL")
-        or ""
-    ).strip()
+    """Resolve Neon/Supabase/Vercel POSTGRES_URL or DATABASE_URL (including prefixed vars), else local SQLite/MySQL."""
+    candidate_keys = [
+        "POSTGRES_URL",
+        "POSTGRES_PRISMA_URL",
+        "POSTGRES_URL_NON_POOLING",
+        "DATABASE_URL",
+        "NEON_DATABASE_URL",
+    ]
+    cloud_url = ""
+    for key in candidate_keys:
+        val = (os.environ.get(key) or "").strip()
+        if val and not val.startswith("sqlite"):
+            cloud_url = val
+            break
 
-    if cloud_url and not cloud_url.startswith("sqlite"):
+    # Also catch custom-prefixed Vercel integration variables like STORAGE_POSTGRES_URL or DB_DATABASE_URL
+    if not cloud_url:
+        for key, val in os.environ.items():
+            if key.endswith(("_POSTGRES_URL", "_DATABASE_URL", "_POSTGRES_PRISMA_URL")):
+                cleaned = (val or "").strip()
+                if cleaned.startswith(("postgres://", "postgresql://")):
+                    cloud_url = cleaned
+                    break
+
+    if cloud_url:
         if cloud_url.startswith("postgres://"):
             cloud_url = "postgresql://" + cloud_url[len("postgres://"):]
         return cloud_url
@@ -60,7 +76,6 @@ def get_database_url() -> str:
         )
 
     if is_vercel_env():
-        # Ephemeral fallback only if DATABASE_URL wasn't configured yet on Vercel
         return "sqlite:////tmp/scretch_tech.db"
 
     return settings.DATABASE_URL

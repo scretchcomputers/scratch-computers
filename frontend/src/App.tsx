@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { Dashboard } from './pages/Dashboard'
 import { Invoices } from './pages/Invoices'
@@ -10,9 +11,44 @@ import { GstReports } from './pages/GstReports'
 import { Settings } from './pages/Settings'
 import { Updates } from './pages/Updates'
 import { Layout } from './components/Layout'
+import { LockScreen } from './components/LockScreen'
 import { ErrorBoundary } from './components/ErrorBoundary'
+import { useAuth } from './contexts/AuthContext'
 
 function App() {
+  const { loading, isLocked, status, lockApp } = useAuth()
+
+  // Auto-lock timer when enabled in Settings -> Security & Lock
+  useEffect(() => {
+    const mins = Number(status.auto_lock_minutes || 0)
+    if (!status.lock_enabled || isLocked || mins <= 0) return
+
+    let timer = window.setTimeout(() => lockApp(), mins * 60 * 1000)
+    const resetTimer = () => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => lockApp(), mins * 60 * 1000)
+    }
+
+    const events = ['mousedown', 'keydown', 'touchstart', 'scroll']
+    events.forEach((ev) => window.addEventListener(ev, resetTimer, { passive: true }))
+    return () => {
+      window.clearTimeout(timer)
+      events.forEach((ev) => window.removeEventListener(ev, resetTimer))
+    }
+  }, [status.lock_enabled, status.auto_lock_minutes, isLocked])
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-950 text-white">
+        <div className="animate-spin rounded-full h-9 w-9 border-b-2 border-indigo-400"></div>
+      </div>
+    )
+  }
+
+  if (status.lock_enabled && isLocked) {
+    return <LockScreen />
+  }
+
   return (
     <ErrorBoundary>
       <Layout>

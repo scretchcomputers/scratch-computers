@@ -518,7 +518,7 @@ export function Settings() {
     setWantLoginPage(true)
   }
 
-  const handleSaveSecurity = async (e: FormEvent, regenerateKey = false) => {
+const handleSaveSecurity = async (e: FormEvent, regenerateKey = false) => {
     e.preventDefault()
     if (newPassword && newPassword !== confirmPassword) {
       alert('New password and confirmation do not match.')
@@ -543,8 +543,8 @@ export function Settings() {
       setNewPassword('')
       setConfirmPassword('')
       setSecurityAnswer('')
+      setAdminSession(res.data?.admin_name || adminName, res.data?.session_token)
       await refreshStatus()
-      setAdminSession(res.data?.admin_name || adminName)
       setSaveMessage(
         regenerateKey
           ? 'New Recovery Key generated. Save it in a safe place.'
@@ -556,12 +556,12 @@ export function Settings() {
       setSecBusy(false)
     }
   }
-
-  const handleSaveStaff = async (e: FormEvent) => {
+const handleSaveStaff = async (e: FormEvent) => {
     e.preventDefault()
     try {
       setSecBusy(true)
-      await api.post('/auth/staff', {
+      setSaveMessage(null)
+      const res = await api.post('/auth/staff', {
         staff_enabled: staffEnabled,
         staff_name: staffName,
         staff_pin: staffPin,
@@ -569,10 +569,13 @@ export function Settings() {
       })
       setStaffPin('')
       setStaffAdminPw('')
+      if (res?.data?.session_token) {
+        setAdminSession(adminName, res.data.session_token)
+      }
       await refreshStatus()
-      setSaveMessage(staffEnabled ? 'Counter Staff access updated.' : 'Counter Staff access disabled.')
+      setSaveMessage('Counter Staff PIN settings updated.')
     } catch (err: any) {
-      alert(err.response?.data?.detail || err.message || 'Failed to update Staff access')
+      alert(err.response?.data?.detail || err.message || 'Failed to update Counter Staff PIN')
     } finally {
       setSecBusy(false)
     }
