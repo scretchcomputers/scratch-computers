@@ -39,13 +39,22 @@ def get_runtime_dir(subdir: str) -> str:
     return path
 
 
+def get_detected_db_env_keys() -> list[str]:
+    """Return names of Postgres-related env vars present (never values)."""
+    return sorted(
+        k
+        for k, v in os.environ.items()
+        if ("POSTGRES" in k or "DATABASE_URL" in k or "NEON" in k) and (v or "").strip()
+    )
+
+
 def get_database_url() -> str:
-    """Resolve Neon/Supabase/Vercel POSTGRES_URL or DATABASE_URL (including prefixed vars), else local SQLite/MySQL."""
+    """Resolve Neon/Supabase/Vercel POSTGRES_URL or DATABASE_URL, else local SQLite/MySQL."""
     candidate_keys = [
+        "DATABASE_URL",
         "POSTGRES_URL",
         "POSTGRES_PRISMA_URL",
         "POSTGRES_URL_NON_POOLING",
-        "DATABASE_URL",
         "NEON_DATABASE_URL",
     ]
     cloud_url = ""
@@ -55,10 +64,10 @@ def get_database_url() -> str:
             cloud_url = val
             break
 
-    # Also catch custom-prefixed Vercel integration variables like STORAGE_POSTGRES_URL or DB_DATABASE_URL
+    # Catch prefixed Vercel Neon variables such as STORAGE_DATABASE_URL or STORAGE_POSTGRES_URL
     if not cloud_url:
         for key, val in os.environ.items():
-            if key.endswith(("_POSTGRES_URL", "_DATABASE_URL", "_POSTGRES_PRISMA_URL")):
+            if key.endswith(("_POSTGRES_URL", "_DATABASE_URL", "_POSTGRES_PRISMA_URL", "_POSTGRES_URL_NON_POOLING")):
                 cleaned = (val or "").strip()
                 if cleaned.startswith(("postgres://", "postgresql://")):
                     cloud_url = cleaned
