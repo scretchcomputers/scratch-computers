@@ -10,8 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from config import get_runtime_dir, is_vercel_env, settings
-from database import SessionLocal, engine, init_db
+from config import get_detected_db_env_keys, get_runtime_dir, is_vercel_env, settings
+from database import LAST_DB_ERROR, SessionLocal, engine, init_db
 from models import AppSecurity, BackupLog, BusinessSettings
 from routers import (
     auth,
@@ -191,8 +191,10 @@ def health_check():
         "status": "healthy",
         "app_name": settings.APP_NAME,
         "db_engine": engine.url.get_backend_name(),
+        "db_env_keys": get_detected_db_env_keys(),
+        "db_error": LAST_DB_ERROR,
         "cloud_mode": is_vercel_env(),
-        "timestamp": datetime.datetime.utcnow().isoformat(),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
 
 
