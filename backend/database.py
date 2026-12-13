@@ -3,10 +3,14 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from config import get_database_url, is_vercel_env
 
 Base = declarative_base()
+LAST_DB_ERROR: str | None = None
 
 
 def create_db_engine():
+    global LAST_DB_ERROR
     db_url = get_database_url()
+    is_postgres_url = db_url.startswith(("postgres://", "postgresql://"))
+
     try:
         if db_url.startswith("sqlite"):
             engine = create_engine(
@@ -23,9 +27,14 @@ def create_db_engine():
             )
         with engine.connect():
             pass
+        LAST_DB_ERROR = None
         return engine
     except Exception as e:
-        print(f"[Database Warning] Failed to connect to {db_url}: {e}. Falling back to SQLite.")
+        LAST_DB_ERROR = str(e)
+        print(f"[Database Error] Failed to connect to {db_url}: {e}")
+        if is_vercel_env() and is_postgres_url:
+            raise RuntimeError(f"PostgreSQL connection failed on Vercel: {e}") from e
+        print("[Database Warning] Falling back to SQLite.")
         fallback_url = "sqlite:////tmp/scretch_tech.db" if is_vercel_env() else "sqlite:///./scretch_tech.db"
         return create_engine(
             fallback_url,
