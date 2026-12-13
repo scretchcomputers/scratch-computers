@@ -75,7 +75,9 @@ def get_database_url() -> str:
 
     if cloud_url:
         if cloud_url.startswith("postgres://"):
-            cloud_url = "postgresql://" + cloud_url[len("postgres://"):]
+            cloud_url = "postgresql+psycopg2://" + cloud_url[len("postgres://"):]
+        elif cloud_url.startswith("postgresql://") and not cloud_url.startswith("postgresql+"):
+            cloud_url = "postgresql+psycopg2://" + cloud_url[len("postgresql://"):]
         return cloud_url
 
     if settings.DB_TYPE == "mysql":
