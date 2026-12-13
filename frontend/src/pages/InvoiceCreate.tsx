@@ -15,6 +15,8 @@ import { Select } from '../components/ui/Select'
 import { Modal } from '../components/ui/Modal'
 import { INDIA_STATES_UTS, getCitiesForState, detectInterstate, checkB2CWarning } from '../data/indiaLocations'
 
+type WarrantyUnit = 'months' | 'years'
+
 interface InvoiceForm {
   doc_type: 'INVOICE' | 'QUOTATION'
   invoice_date: string
@@ -57,11 +59,14 @@ interface InvoiceItemForm {
   item_name: string
   hsn_sac: string
   serial_number: string
-  warranty_months: number
+  warranty_value: number
+  warranty_unit: WarrantyUnit
   quantity: number
   unit: string
   purchase_price: number
   selling_price: number
+  purchase_gst_inclusive: boolean
+  selling_gst_inclusive: boolean
   gst_rate: number
   supply_nature: string
   amount: number
@@ -74,8 +79,11 @@ interface CatalogItem {
   hsn_sac: string
   purchase_price: number
   selling_price: number
+  purchase_gst_inclusive?: boolean
+  selling_gst_inclusive?: boolean
   gst_rate: number
   warranty_months?: number
+  warranty_unit?: WarrantyUnit | string
   unit: string
   stock_qty?: number
 }
@@ -93,10 +101,41 @@ interface ProductBundle {
     unit: string
     purchase_price: number
     selling_price: number
+    purchase_gst_inclusive?: boolean
+    selling_gst_inclusive?: boolean
     gst_rate: number
     warranty_months: number
+    warranty_unit?: WarrantyUnit | string
     stock_qty: number
   }>
+}
+
+function normalizeWarrantyUnit(unit?: string): WarrantyUnit {
+  return (unit || 'months').toLowerCase() === 'years' ? 'years' : 'months'
+}
+
+function monthsToDisplayValue(months: number, unit: WarrantyUnit): number {
+  const m = Math.max(0, Number(months || 0))
+  if (unit === 'years') {
+    return Number((m / 12).toFixed(2))
+  }
+  return Math.round(m)
+}
+
+function displayValueToMonths(val: number, unit: WarrantyUnit): number {
+  const n = Math.max(0, Number(val || 0))
+  return unit === 'years' ? Math.round(n * 12) : Math.round(n)
+}
+
+function formatCatalogWarranty(months?: number, unit?: string): string {
+  const m = Number(months || 0)
+  if (m <= 0) return ''
+  const u = normalizeWarrantyUnit(unit)
+  if (u === 'years') {
+    const yrs = Number((m / 12).toFixed(1))
+    return `${yrs} ${yrs === 1 ? 'Year' : 'Years'}`
+  }
+  return `${m} ${m === 1 ? 'Month' : 'Months'}`
 }
 
 const defaultCustomer: CustomerForm = {
@@ -104,11 +143,26 @@ const defaultCustomer: CustomerForm = {
   address: '', state: '', city: '', pincode: '', country: 'India'
 }
 
-const defaultItem: InvoiceItemForm = {
-  item_name: '', hsn_sac: '', serial_number: '', warranty_months: 0,
-  quantity: 1, unit: 'PCS', purchase_price: 0, selling_price: 0,
-  gst_rate: 18, supply_nature: 'Taxable', amount: 0
-}
+const createDefaultItem = (
+  defaultPurchaseIncl = false,
+  defaultSellingIncl = false,
+  defaultGstRate = 18
+): InvoiceItemForm => ({
+  item_name: '',
+  hsn_sac: '',
+  serial_number: '',
+  warranty_value: 0,
+  warranty_unit: 'months',
+  quantity: 1,
+  unit: 'PCS',
+  purchase_price: 0,
+  selling_price: 0,
+  purchase_gst_inclusive: defaultPurchaseIncl,
+  selling_gst_inclusive: defaultSellingIncl,
+  gst_rate: defaultGstRate,
+  supply_nature: 'Taxable',
+  amount: 0,
+})
 
 export function InvoiceCreate() {
   const { id } = useParams<{ id?: string }>()
@@ -158,7 +212,7 @@ export function InvoiceCreate() {
       extra_expenses: 0,
       notes: '',
       terms_and_conditions: '',
-      items: [defaultItem],
+      items: [createDefaultItem()],
     }
   })
 
@@ -192,26 +246,41 @@ export function InvoiceCreate() {
       const loadedCatalog = Array.isArray(catalogRes.data) ? catalogRes.data : (catalogRes.data?.items || [])
       setCatalogItems(loadedCatalog)
       setBundles(bundlesRes.data?.bundles || [])
-      if (settingsRes.data) {
-        setSettings(settingsRes.data)
+      const loadedSettings = settingsRes.data || null
+      if (loadedSettings) {
+        setSettings(loadedSettings)
       }
+
+      const defPurchIncl = Boolean(loadedSettings?.default_purchase_gst_inclusive)
+      const defSellIncl = Boolean(loadedSettings?.default_selling_gst_inclusive)
+      const defGst = Number(loadedSettings?.default_gst_rate ?? 18)
 
       if (isEditMode && invoiceRes.data?.invoice) {
         const inv = invoiceRes.data.invoice
-        const invItems = (invoiceRes.data.items || []).map((item: any) => ({
-          catalog_item_id: item.catalog_item_id ?? undefined,
-          item_name: item.item_name || '',
-          hsn_sac: item.hsn_sac || '',
-          serial_number: item.serial_number || '',
-          warranty_months: Number(item.warranty_months ?? 0),
-          quantity: Number(item.quantity ?? 1),
-          unit: item.unit || 'PCS',
-          purchase_price: Number(item.purchase_price ?? 0),
-          selling_price: Number(item.selling_price ?? 0),
-          gst_rate: Number(item.gst_rate ?? 18),
-          supply_nature: item.supply_nature || 'Taxable',
-          amount: Number(item.amount ?? 0),
-        }))
+        const invPricingInclusive = inv.pricing_mode === 'inclusive'
+        const invItems: InvoiceItemForm[] = (invoiceRes.data.items || []).map((item: any) => {
+          const wUnit = normalizeWarrantyUnit(item.warranty_unit)
+          const wMonths = Number(item.warranty_months ?? 0)
+          return {
+            catalog_item_id: item.catalog_item_id ?? undefined,
+            item_name: item.item_name || '',
+            hsn_sac: item.hsn_sac || '',
+            serial_number: item.serial_number || '',
+            warranty_value: monthsToDisplayValue(wMonths, wUnit),
+            warranty_unit: wUnit,
+            quantity: Number(item.quantity ?? 1),
+            unit: item.unit || 'PCS',
+            purchase_price: Number(item.purchase_price ?? 0),
+            selling_price: Number(item.selling_price ?? 0),
+            purchase_gst_inclusive: Boolean(item.purchase_gst_inclusive ?? false),
+            selling_gst_inclusive: Boolean(
+              item.selling_gst_inclusive !== undefined ? item.selling_gst_inclusive : invPricingInclusive
+            ),
+            gst_rate: Number(item.gst_rate ?? 18),
+            supply_nature: item.supply_nature || 'Taxable',
+            amount: Number(item.amount ?? 0),
+          }
+        })
 
         reset({
           doc_type: (inv.doc_type || 'INVOICE').toUpperCase() === 'QUOTATION' ? 'QUOTATION' : 'INVOICE',
@@ -244,14 +313,16 @@ export function InvoiceCreate() {
           courier_charges: Number(inv.courier_charges ?? 0),
           extra_expenses: Number(inv.extra_expenses ?? 0),
           notes: inv.notes || '',
-          terms_and_conditions: inv.terms_and_conditions || settingsRes.data?.invoice_terms || '',
-          items: invItems.length > 0 ? invItems : [defaultItem],
+          terms_and_conditions: inv.terms_and_conditions || loadedSettings?.invoice_terms || '',
+          items: invItems.length > 0 ? invItems : [createDefaultItem(defPurchIncl, defSellIncl, defGst)],
         })
-      } else if (settingsRes.data) {
-        setValue('terms_and_conditions', settingsRes.data.invoice_terms || '')
-        const defaultState = settingsRes.data.default_state || settingsRes.data.state || ''
+      } else if (loadedSettings) {
+        setValue('terms_and_conditions', loadedSettings.invoice_terms || '')
+        const defaultState = loadedSettings.default_state || loadedSettings.state || ''
         setValue('customer_data.state', defaultState)
         setValue('place_of_supply', defaultState)
+        setValue('pricing_mode', defSellIncl ? 'inclusive' : 'exclusive')
+        replace([createDefaultItem(defPurchIncl, defSellIncl, defGst)])
       }
     } catch (error) {
       console.error('Failed to fetch initial data:', error)
@@ -260,39 +331,41 @@ export function InvoiceCreate() {
     }
   }
 
-  const calculateItemTotals = (item: InvoiceItemForm, isInterstate: boolean, pricingMode: string) => {
+  const calculateItemTotals = (item: InvoiceItemForm, isInterstate: boolean) => {
     const qty = Number(item.quantity || 0)
     const sellingPrice = Number(item.selling_price || 0)
+    const purchasePrice = Number(item.purchase_price || 0)
     const isTaxable = (item.supply_nature || 'Taxable') === 'Taxable'
     const gstRate = isTaxable ? Number(item.gst_rate || 0) : 0
 
-    let taxableAmount: number
-    let grossAmount: number
+    const grossSelling = qty * sellingPrice
+    const taxableAmount = (item.selling_gst_inclusive && gstRate > 0)
+      ? grossSelling / (1 + gstRate / 100)
+      : grossSelling
 
-    if (pricingMode === 'inclusive' && gstRate > 0) {
-      grossAmount = qty * sellingPrice
-      taxableAmount = grossAmount / (1 + gstRate / 100)
-    } else {
-      taxableAmount = qty * sellingPrice
-      grossAmount = taxableAmount * (1 + gstRate / 100)
-    }
+    const grossPurchase = qty * purchasePrice
+    const netPurchaseCost = (item.purchase_gst_inclusive && gstRate > 0)
+      ? grossPurchase / (1 + gstRate / 100)
+      : grossPurchase
 
     const gst = calculateGST(taxableAmount, gstRate, isInterstate)
+    const totalAmount = taxableAmount + gst.total
 
     return {
       amount: taxableAmount,
-      gross_amount: grossAmount,
+      net_purchase_cost: netPurchaseCost,
+      gross_amount: totalAmount,
       cgst: gst.cgst,
       sgst: gst.sgst,
       igst: gst.igst,
       total_tax: gst.total,
+      item_profit: taxableAmount - netPurchaseCost,
     }
   }
 
   const calculateTotals = () => {
     const values = getValues()
-    const isInterstate = values.is_interstate
-    const pricingMode = values.pricing_mode || 'exclusive'
+    const isInterstate = Boolean(values.is_interstate)
     const itemsList = values.items || []
 
     let subtotal_selling = 0
@@ -302,9 +375,9 @@ export function InvoiceCreate() {
     let total_igst = 0
 
     itemsList.forEach((item: InvoiceItemForm) => {
-      const { amount, cgst, sgst, igst } = calculateItemTotals(item, isInterstate, pricingMode)
+      const { amount, net_purchase_cost, cgst, sgst, igst } = calculateItemTotals(item, isInterstate)
       subtotal_selling += amount
-      subtotal_purchase += Number(item.quantity || 0) * Number(item.purchase_price || 0)
+      subtotal_purchase += net_purchase_cost
       total_cgst += cgst
       total_sgst += sgst
       total_igst += igst
@@ -343,6 +416,15 @@ export function InvoiceCreate() {
 
   const totals = calculateTotals()
 
+  const handleGlobalPricingModeChange = (mode: string) => {
+    setValue('pricing_mode', mode)
+    const isIncl = mode === 'inclusive'
+    const currentItems = getValues('items') || []
+    currentItems.forEach((_, idx) => {
+      setValue(`items.${idx}.selling_gst_inclusive`, isIncl)
+    })
+  }
+
   const handleCustomerSelect = (customer: any) => {
     const sellerState = settings?.default_state || settings?.state || ''
     setValue('customer_id', customer.id)
@@ -367,12 +449,24 @@ export function InvoiceCreate() {
 
   const handleCatalogItemSelect = (catalogItem: CatalogItem, index: number) => {
     const qty = Number(getValues(`items.${index}.quantity`) || 1)
+    const wUnit = normalizeWarrantyUnit(catalogItem.warranty_unit)
+    const wMonths = Number(catalogItem.warranty_months || 0)
+
     setValue(`items.${index}.catalog_item_id`, catalogItem.id)
     setValue(`items.${index}.item_name`, catalogItem.name)
     setValue(`items.${index}.hsn_sac`, catalogItem.hsn_sac || '')
-    setValue(`items.${index}.warranty_months`, Number(catalogItem.warranty_months || 0))
+    setValue(`items.${index}.warranty_unit`, wUnit)
+    setValue(`items.${index}.warranty_value`, monthsToDisplayValue(wMonths, wUnit))
     setValue(`items.${index}.purchase_price`, catalogItem.purchase_price || 0)
     setValue(`items.${index}.selling_price`, catalogItem.selling_price || 0)
+    setValue(
+      `items.${index}.purchase_gst_inclusive`,
+      Boolean(catalogItem.purchase_gst_inclusive ?? settings?.default_purchase_gst_inclusive ?? false)
+    )
+    setValue(
+      `items.${index}.selling_gst_inclusive`,
+      Boolean(catalogItem.selling_gst_inclusive ?? (getValues('pricing_mode') === 'inclusive'))
+    )
     setValue(`items.${index}.gst_rate`, catalogItem.gst_rate ?? 18)
     setValue(`items.${index}.supply_nature`, 'Taxable')
     setValue(`items.${index}.unit`, catalogItem.unit || 'PCS')
@@ -382,20 +476,29 @@ export function InvoiceCreate() {
   }
 
   const handleApplyBundle = (bundle: ProductBundle) => {
-    const mapped: InvoiceItemForm[] = bundle.items.map((bi) => ({
-      catalog_item_id: bi.catalog_item_id,
-      item_name: bi.item_name,
-      hsn_sac: bi.hsn_sac || '',
-      serial_number: '',
-      warranty_months: Number(bi.warranty_months || 0),
-      quantity: Number(bi.quantity || 1),
-      unit: bi.unit || 'PCS',
-      purchase_price: Number(bi.purchase_price || 0),
-      selling_price: Number(bi.selling_price || 0),
-      gst_rate: Number(bi.gst_rate ?? 18),
-      supply_nature: 'Taxable',
-      amount: Number(bi.quantity || 1) * Number(bi.selling_price || 0),
-    }))
+    const defPurchIncl = Boolean(settings?.default_purchase_gst_inclusive)
+    const defSellIncl = getValues('pricing_mode') === 'inclusive'
+
+    const mapped: InvoiceItemForm[] = bundle.items.map((bi) => {
+      const wUnit = normalizeWarrantyUnit(bi.warranty_unit)
+      return {
+        catalog_item_id: bi.catalog_item_id,
+        item_name: bi.item_name,
+        hsn_sac: bi.hsn_sac || '',
+        serial_number: '',
+        warranty_value: monthsToDisplayValue(Number(bi.warranty_months || 0), wUnit),
+        warranty_unit: wUnit,
+        quantity: Number(bi.quantity || 1),
+        unit: bi.unit || 'PCS',
+        purchase_price: Number(bi.purchase_price || 0),
+        selling_price: Number(bi.selling_price || 0),
+        purchase_gst_inclusive: Boolean(bi.purchase_gst_inclusive ?? defPurchIncl),
+        selling_gst_inclusive: Boolean(bi.selling_gst_inclusive ?? defSellIncl),
+        gst_rate: Number(bi.gst_rate ?? 18),
+        supply_nature: 'Taxable',
+        amount: Number(bi.quantity || 1) * Number(bi.selling_price || 0),
+      }
+    })
 
     const current = getValues('items') || []
     const nonBlank = current.filter((it) => (it.item_name || '').trim() !== '')
@@ -406,13 +509,31 @@ export function InvoiceCreate() {
   const onSubmit = async (data: InvoiceForm, finalize = false, openCollectQr = false) => {
     setSaving(true)
     try {
-      const normalizedItems = data.items.map((it) => ({
-        ...it,
-        serial_number: (it.serial_number || '').trim(),
-        warranty_months: Math.max(0, Number(it.warranty_months || 0)),
-        supply_nature: it.supply_nature || 'Taxable',
-        gst_rate: (it.supply_nature || 'Taxable') === 'Taxable' ? Number(it.gst_rate || 0) : 0,
-      }))
+      const normalizedItems = data.items.map((it) => {
+        const wUnit = normalizeWarrantyUnit(it.warranty_unit)
+        const wMonths = displayValueToMonths(it.warranty_value, wUnit)
+        return {
+          catalog_item_id: it.catalog_item_id,
+          item_name: it.item_name,
+          hsn_sac: it.hsn_sac,
+          serial_number: (it.serial_number || '').trim(),
+          warranty_months: wMonths,
+          warranty_unit: wUnit,
+          quantity: Number(it.quantity || 0),
+          unit: it.unit || 'PCS',
+          purchase_price: Number(it.purchase_price || 0),
+          selling_price: Number(it.selling_price || 0),
+          purchase_gst_inclusive: Boolean(it.purchase_gst_inclusive),
+          selling_gst_inclusive: Boolean(it.selling_gst_inclusive),
+          supply_nature: it.supply_nature || 'Taxable',
+          gst_rate: (it.supply_nature || 'Taxable') === 'Taxable' ? Number(it.gst_rate || 0) : 0,
+          amount: Number(it.amount || 0),
+        }
+      })
+
+      // Keep invoice pricing_mode='exclusive' when items have mixed inclusive/exclusive flags so per-item flags govern accurately
+      const allInclusive = normalizedItems.length > 0 && normalizedItems.every((it) => it.selling_gst_inclusive)
+      const effectivePricingMode = allInclusive ? 'inclusive' : 'exclusive'
 
       if (isEditMode && id) {
         const updatePayload = {
@@ -432,7 +553,7 @@ export function InvoiceCreate() {
           customer_pincode: data.customer_data.pincode || null,
           place_of_supply: data.place_of_supply || data.customer_data.state,
           is_interstate: data.is_interstate,
-          pricing_mode: data.pricing_mode,
+          pricing_mode: effectivePricingMode,
           discount_type: data.discount_type,
           discount_value: data.discount_value,
           discount_amount: totals.discount_amount,
@@ -449,6 +570,7 @@ export function InvoiceCreate() {
       } else {
         const submitData = {
           ...data,
+          pricing_mode: effectivePricingMode,
           reverse_charge: data.doc_type === 'INVOICE' ? Boolean(data.reverse_charge) : false,
           items: normalizedItems,
           status: finalize ? 'Finalized' : 'Draft',
@@ -733,7 +855,20 @@ export function InvoiceCreate() {
                       Load PC Bundle
                     </Button>
                   )}
-                  <Button variant="outline" size="sm" type="button" onClick={() => append({ ...defaultItem })}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    type="button"
+                    onClick={() =>
+                      append(
+                        createDefaultItem(
+                          Boolean(settings?.default_purchase_gst_inclusive),
+                          watchedValues.pricing_mode === 'inclusive',
+                          Number(settings?.default_gst_rate ?? 18)
+                        )
+                      )
+                    }
+                  >
                     <Plus className="w-4 h-4 mr-1" />
                     Add Item
                   </Button>
@@ -741,11 +876,19 @@ export function InvoiceCreate() {
               </CardHeader>
               <CardBody>
                 {fields.map((field, index) => {
-                  const lineNature = watchedValues.items?.[index]?.supply_nature || 'Taxable'
-                  const currentItem = watchedValues.items?.[index] || defaultItem
+                  const currentItem = watchedValues.items?.[index] || createDefaultItem()
+                  const lineNature = currentItem.supply_nature || 'Taxable'
                   const isInterstate = Boolean(watchedValues.is_interstate)
-                  const pricingMode = watchedValues.pricing_mode || 'exclusive'
-                  const { amount, cgst, sgst, igst } = calculateItemTotals(currentItem, isInterstate, pricingMode)
+                  const {
+                    amount,
+                    net_purchase_cost,
+                    cgst,
+                    sgst,
+                    igst,
+                    total_tax,
+                    gross_amount,
+                    item_profit,
+                  } = calculateItemTotals(currentItem, isInterstate)
 
                   return (
                     <div key={field.id} className="border border-gray-200 dark:border-gray-700 rounded-lg p-4 mb-4 space-y-4">
@@ -788,21 +931,43 @@ export function InvoiceCreate() {
                           control={control}
                           render={({ field }) => <Input label="Serial No. (RMA)" {...field} placeholder="Optional S/N" />}
                         />
-                        <Controller
-                          name={`items.${index}.warranty_months`}
-                          control={control}
-                          render={({ field }) => (
-                            <Input
-                              label="Warranty (Months)"
-                              {...field}
-                              type="number"
-                              min="0"
-                              step="1"
-                              placeholder="0"
-                              onChange={(e) => field.onChange(Math.max(0, parseInt(e.target.value || '0', 10) || 0))}
+
+                        {/* Warranty Value + Unit (Months / Years) */}
+                        <div className="w-full">
+                          <label className="label">Warranty</label>
+                          <div className="flex gap-1.5">
+                            <Controller
+                              name={`items.${index}.warranty_value`}
+                              control={control}
+                              render={({ field }) => (
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step={currentItem.warranty_unit === 'years' ? '0.5' : '1'}
+                                  value={field.value ?? 0}
+                                  onChange={(e) => field.onChange(Math.max(0, parseFloat(e.target.value) || 0))}
+                                  placeholder="0"
+                                  className="input w-20"
+                                />
+                              )}
                             />
-                          )}
-                        />
+                            <Controller
+                              name={`items.${index}.warranty_unit`}
+                              control={control}
+                              render={({ field }) => (
+                                <select
+                                  value={field.value || 'months'}
+                                  onChange={(e) => field.onChange(e.target.value as WarrantyUnit)}
+                                  className="input flex-1"
+                                >
+                                  <option value="months">Months</option>
+                                  <option value="years">Years</option>
+                                </select>
+                              )}
+                            />
+                          </div>
+                        </div>
+
                         <Controller
                           name={`items.${index}.quantity`}
                           control={control}
@@ -826,41 +991,80 @@ export function InvoiceCreate() {
                           control={control}
                           render={({ field }) => <Input label="Unit" {...field} placeholder="PCS" />}
                         />
+
+                        {/* Purchase Price + GST Already Added toggle (Admin Only) */}
                         {isAdmin && (
+                          <div className="w-full space-y-1">
+                            <Controller
+                              name={`items.${index}.purchase_price`}
+                              control={control}
+                              render={({ field }) => (
+                                <Input
+                                  label="Purchase Price"
+                                  {...field}
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  placeholder="Cost price"
+                                  onChange={(e) => field.onChange(parseFloat(e.target.value) || 0)}
+                                />
+                              )}
+                            />
+                            <Controller
+                              name={`items.${index}.purchase_gst_inclusive`}
+                              control={control}
+                              render={({ field }) => (
+                                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-gray-600 dark:text-gray-300 cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(field.value)}
+                                    onChange={(e) => field.onChange(e.target.checked)}
+                                    className="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                                  />
+                                  <span>GST already added</span>
+                                </label>
+                              )}
+                            />
+                          </div>
+                        )}
+
+                        {/* Selling Price + GST Already Added toggle */}
+                        <div className="w-full space-y-1">
                           <Controller
-                            name={`items.${index}.purchase_price`}
+                            name={`items.${index}.selling_price`}
                             control={control}
                             render={({ field }) => (
                               <Input
-                                label="Purchase Price"
+                                label="Selling Price *"
                                 {...field}
                                 type="number"
                                 step="0.01"
                                 min="0"
-                                placeholder="Cost price"
-                                onChange={(e) => field.onChange(parseFloat(e.target.value) || 0)}
+                                onChange={(e) => {
+                                  const price = parseFloat(e.target.value) || 0
+                                  field.onChange(price)
+                                  setValue(`items.${index}.amount`, price * (getValues(`items.${index}.quantity`) || 0))
+                                }}
                               />
                             )}
                           />
-                        )}
-                        <Controller
-                          name={`items.${index}.selling_price`}
-                          control={control}
-                          render={({ field }) => (
-                            <Input
-                              label="Selling Price *"
-                              {...field}
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              onChange={(e) => {
-                                const price = parseFloat(e.target.value) || 0
-                                field.onChange(price)
-                                setValue(`items.${index}.amount`, price * (getValues(`items.${index}.quantity`) || 0))
-                              }}
-                            />
-                          )}
-                        />
+                          <Controller
+                            name={`items.${index}.selling_gst_inclusive`}
+                            control={control}
+                            render={({ field }) => (
+                              <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(field.value)}
+                                  onChange={(e) => field.onChange(e.target.checked)}
+                                  className="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                                />
+                                <span>GST already added</span>
+                              </label>
+                            )}
+                          />
+                        </div>
+
                         <Controller
                           name={`items.${index}.supply_nature`}
                           control={control}
@@ -880,7 +1084,7 @@ export function InvoiceCreate() {
                                 if (nature !== 'Taxable') {
                                   setValue(`items.${index}.gst_rate`, 0)
                                 } else if (Number(getValues(`items.${index}.gst_rate`)) === 0) {
-                                  setValue(`items.${index}.gst_rate`, 18)
+                                  setValue(`items.${index}.gst_rate`, Number(settings?.default_gst_rate ?? 18))
                                 }
                               }}
                             />
@@ -907,25 +1111,45 @@ export function InvoiceCreate() {
                         />
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-gray-200 dark:border-gray-700">
+                      {/* Separated Live Columns: Taxable Amt | GST % | GST Amt | Total Amt (+ Profit for Admin) */}
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-3 border-t border-gray-200 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-900/30 rounded-lg p-2.5 text-sm">
                         <div>
-                          <label className="label">Taxable Amount</label>
-                          <p className="font-medium text-gray-900 dark:text-white">{formatCurrency(amount)}</p>
+                          <label className="text-[11px] uppercase tracking-wider text-gray-500 block">Taxable Amt</label>
+                          <p className="font-semibold text-gray-900 dark:text-white">{formatCurrency(amount)}</p>
                         </div>
                         <div>
-                          <label className="label">{isInterstate ? 'IGST' : 'CGST'}</label>
-                          <p className="font-medium text-gray-900 dark:text-white">{formatCurrency(isInterstate ? igst : cgst)}</p>
+                          <label className="text-[11px] uppercase tracking-wider text-gray-500 block">GST %</label>
+                          <p className="font-semibold text-gray-900 dark:text-white">
+                            {lineNature === 'Taxable' ? `${currentItem.gst_rate}%` : '0%'}
+                          </p>
                         </div>
-                        {!isInterstate && (
+                        <div>
+                          <label className="text-[11px] uppercase tracking-wider text-gray-500 block">
+                            {isInterstate ? 'IGST Amt' : 'GST Amt (C+S)'}
+                          </label>
+                          <p className="font-semibold text-gray-900 dark:text-white">{formatCurrency(total_tax)}</p>
+                          {!isInterstate && total_tax > 0 && (
+                            <p className="text-[10px] text-gray-500">
+                              C: {formatCurrency(cgst)} · S: {formatCurrency(sgst)}
+                            </p>
+                          )}
+                          {isInterstate && total_tax > 0 && (
+                            <p className="text-[10px] text-gray-500">IGST: {formatCurrency(igst)}</p>
+                          )}
+                        </div>
+                        <div>
+                          <label className="text-[11px] uppercase tracking-wider text-gray-500 block">Total Amt</label>
+                          <p className="font-bold text-primary-600 dark:text-primary-400">{formatCurrency(gross_amount)}</p>
+                        </div>
+                        {isAdmin && (
                           <div>
-                            <label className="label">SGST</label>
-                            <p className="font-medium text-gray-900 dark:text-white">{formatCurrency(sgst)}</p>
+                            <label className="text-[11px] uppercase tracking-wider text-purple-500 block">Net Profit</label>
+                            <p className={`font-semibold ${item_profit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600'}`}>
+                              {formatCurrency(item_profit)}
+                            </p>
+                            <p className="text-[10px] text-gray-500">Cost: {formatCurrency(net_purchase_cost)}</p>
                           </div>
                         )}
-                        <div>
-                          <label className="label">Total</label>
-                          <p className="font-medium text-gray-900 dark:text-white">{formatCurrency(amount + cgst + sgst + igst)}</p>
-                        </div>
                       </div>
                     </div>
                   )
@@ -934,7 +1158,21 @@ export function InvoiceCreate() {
                 {fields.length === 0 && (
                   <div className="text-center py-8 text-gray-500 dark:text-gray-400">
                     <p>No items added yet</p>
-                    <Button variant="outline" size="sm" type="button" onClick={() => append({ ...defaultItem })} className="mt-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      type="button"
+                      onClick={() =>
+                        append(
+                          createDefaultItem(
+                            Boolean(settings?.default_purchase_gst_inclusive),
+                            watchedValues.pricing_mode === 'inclusive',
+                            Number(settings?.default_gst_rate ?? 18)
+                          )
+                        )
+                      }
+                      className="mt-2"
+                    >
                       <Plus className="w-4 h-4 mr-1" />
                       Add First Item
                     </Button>
@@ -1027,13 +1265,13 @@ export function InvoiceCreate() {
                   control={control}
                   render={({ field }) => (
                     <Select
-                      label="Pricing Mode"
+                      label="Apply GST Mode to All Selling Prices"
                       value={field.value}
                       options={[
-                        { value: 'exclusive', label: 'GST Exclusive' },
-                        { value: 'inclusive', label: 'GST Inclusive' },
+                        { value: 'exclusive', label: 'GST Exclusive (Add GST on top)' },
+                        { value: 'inclusive', label: 'GST Inclusive (GST already added)' },
                       ]}
-                      onChange={(e) => field.onChange(e.target.value)}
+                      onChange={(e) => handleGlobalPricingModeChange(e.target.value)}
                     />
                   )}
                 />
@@ -1131,13 +1369,13 @@ export function InvoiceCreate() {
               </CardHeader>
               <CardBody className="space-y-3">
                 <div className="flex justify-between text-sm">
-                  <span className="text-gray-600 dark:text-gray-400">Subtotal (Selling)</span>
+                  <span className="text-gray-600 dark:text-gray-400">Taxable Subtotal</span>
                   <span className="font-medium text-gray-900 dark:text-white">{formatCurrency(totals.subtotal_selling)}</span>
                 </div>
                 {isAdmin && (
                   <>
                     <div className="flex justify-between text-sm">
-                      <span className="text-gray-600 dark:text-gray-400">Subtotal (Purchase)</span>
+                      <span className="text-gray-600 dark:text-gray-400">Net Purchase Cost</span>
                       <span className="font-medium text-gray-900 dark:text-white">{formatCurrency(totals.subtotal_purchase)}</span>
                     </div>
                     <div className="flex justify-between text-sm text-green-600 dark:text-green-400">
@@ -1160,7 +1398,7 @@ export function InvoiceCreate() {
                   <span className="font-medium text-gray-900 dark:text-white">{formatCurrency(totals.total_igst)}</span>
                 </div>
                 <div className="flex justify-between text-sm">
-                  <span className="text-gray-600 dark:text-gray-400">Total Tax</span>
+                  <span className="text-gray-600 dark:text-gray-400">Total GST</span>
                   <span className="font-medium text-gray-900 dark:text-white">{formatCurrency(totals.total_tax)}</span>
                 </div>
                 <hr className="border-gray-300 dark:border-gray-600" />
@@ -1195,7 +1433,7 @@ export function InvoiceCreate() {
                 </CardHeader>
                 <CardBody className="space-y-3 text-sm">
                   <div className="flex justify-between">
-                    <span className="text-gray-600 dark:text-gray-400">Total Purchase Cost</span>
+                    <span className="text-gray-600 dark:text-gray-400">Total Purchase Cost (Excl. GST)</span>
                     <span className="font-medium text-gray-900 dark:text-white">{formatCurrency(totals.total_purchase_cost)}</span>
                   </div>
                   <div className="flex justify-between text-green-600 dark:text-green-400">
@@ -1299,30 +1537,37 @@ export function InvoiceCreate() {
             onChange={(e) => setCatalogSearch(e.target.value)}
           />
           <div className="max-h-96 overflow-y-auto space-y-2">
-            {filteredCatalog.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => handleCatalogItemSelect(item, catalogTargetIndex)}
-                className="w-full p-3 text-left border border-gray-200 dark:border-gray-700 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700/50 transition-colors"
-              >
-                <div className="flex justify-between items-center">
-                  <p className="font-medium text-gray-900 dark:text-white">{item.name}</p>
-                  {item.stock_qty !== undefined && (
-                    <span className={`text-xs font-medium ${item.stock_qty <= 0 ? 'text-red-500' : 'text-green-600'}`}>
-                      Stock: {item.stock_qty} {item.unit}
-                    </span>
+            {filteredCatalog.map((item) => {
+              const wLabel = formatCatalogWarranty(item.warranty_months, item.warranty_unit)
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleCatalogItemSelect(item, catalogTargetIndex)}
+                  className="w-full p-3 text-left border border-gray-200 dark:border-gray-700 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700/50 transition-colors"
+                >
+                  <div className="flex justify-between items-center">
+                    <p className="font-medium text-gray-900 dark:text-white">{item.name}</p>
+                    {item.stock_qty !== undefined && (
+                      <span className={`text-xs font-medium ${item.stock_qty <= 0 ? 'text-red-500' : 'text-green-600'}`}>
+                        Stock: {item.stock_qty} {item.unit}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-sm text-gray-500 dark:text-gray-400">
+                    HSN: {item.hsn_sac || '-'} • Rate: {formatCurrency(item.selling_price)}
+                    {item.selling_gst_inclusive ? ' (Incl. GST)' : ''} • GST: {item.gst_rate}%
+                    {wLabel ? ` • Warranty: ${wLabel}` : ''}
+                  </p>
+                  {isAdmin && (
+                    <p className="text-xs text-gray-400 dark:text-gray-500">
+                      Purchase: {formatCurrency(item.purchase_price)}
+                      {item.purchase_gst_inclusive ? ' (Incl. GST)' : ''}
+                    </p>
                   )}
-                </div>
-                <p className="text-sm text-gray-500 dark:text-gray-400">
-                  HSN: {item.hsn_sac || '-'} • Rate: {formatCurrency(item.selling_price)} • GST: {item.gst_rate}%
-                  {item.warranty_months ? ` • Warranty: ${item.warranty_months}M` : ''}
-                </p>
-                {isAdmin && (
-                  <p className="text-xs text-gray-400 dark:text-gray-500">Purchase: {formatCurrency(item.purchase_price)}</p>
-                )}
-              </button>
-            ))}
+                </button>
+              )
+            })}
             {filteredCatalog.length === 0 && (
               <p className="text-center text-gray-500 dark:text-gray-400 py-8">No items in catalog.</p>
             )}

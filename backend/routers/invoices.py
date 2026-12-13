@@ -1,6 +1,5 @@
 import base64
 import json
-import os
 import smtplib
 import ssl
 import urllib.error
@@ -35,13 +34,24 @@ VALID_CUSTOMER_COLUMNS = {
 VALID_INVOICE_COLUMNS = {
     col.name
     for col in Invoice.__table__.columns
-    if col.name not in ("id", "created_at", "updated_at", "stock_deducted", "razorpay_qr_id", "razorpay_qr_url")
+    if col.name
+    not in (
+        "id",
+        "created_at",
+        "updated_at",
+        "stock_deducted",
+        "razorpay_qr_id",
+        "razorpay_qr_url",
+        "razorpay_payment_link_id",
+        "razorpay_payment_link_url",
+    )
 }
 VALID_ITEM_COLUMNS = {
     col.name for col in InvoiceItem.__table__.columns if col.name not in ("id", "invoice_id")
 }
 ACTIVE_STOCK_STATUSES = {"Finalized", "Paid", "Partially Paid", "Overdue"}
 VALID_SUPPLY_NATURES = {"Taxable", "Nil_Rated", "Exempt", "Non_GST"}
+NPCI_GALLERY_UPI_LIMIT = 2000.0
 
 
 class InvoiceStatus(str, Enum):
@@ -93,6 +103,11 @@ def _normalize_doc_type(value: Optional[str]) -> str:
     return "QUOTATION" if cleaned == "QUOTATION" else "INVOICE"
 
 
+def _normalize_warranty_unit(value: Optional[str]) -> str:
+    cleaned = (value or "months").strip().lower()
+    return "years" if cleaned in ("year", "years", "yr", "yrs") else "months"
+
+
 def _razorpay_request(
     method: str,
     path: str,
@@ -129,10 +144,58 @@ def _razorpay_request(
         raise HTTPException(status_code=502, detail=f"Could not reach Razorpay: {exc}")
 
 
+def _create_or_get_razorpay_payment_link(
+    invoice: Invoice,
+    amount_due: float,
+    settings: BusinessSettings,
+    db: Session,
+) -> Optional[str]:
+    """Create a Razorpay Payment Link (no ₹2,000 gallery UPI cap) when Razorpay keys are configured."""
+    rzp_key = (settings.razorpay_key_id if settings else "" or "").strip()
+    rzp_secret = (settings.razorpay_key_secret if settings else "" or "").strip()
+    if not rzp_key or not rzp_secret or amount_due <= 0:
+        return None
+
+    if invoice.razorpay_payment_link_url and invoice.razorpay_payment_link_id:
+        return invoice.razorpay_payment_link_url
+
+    customer_payload: Dict[str, Any] = {"name": (invoice.customer_name or "Customer")[:80]}
+    if invoice.customer_email and "@" in invoice.customer_email:
+        customer_payload["email"] = invoice.customer_email.strip()
+    mobile_digits = "".join(ch for ch in (invoice.customer_mobile or "") if ch.isdigit())
+    if len(mobile_digits) >= 10:
+        customer_payload["contact"] = f"+91{mobile_digits[-10:]}"
+
+    link_resp = _razorpay_request(
+        "POST",
+        "/payment_links",
+        rzp_key,
+        rzp_secret,
+        {
+            "amount": int(round(amount_due * 100)),
+            "currency": "INR",
+            "accept_partial": True,
+            "description": f"Invoice {invoice.invoice_number} - {(settings.business_name or 'Scratch Computers')[:60]}",
+            "customer": customer_payload,
+            "notify": {"sms": False, "email": False},
+            "reminder_enable": False,
+            "notes": {
+                "invoice_id": str(invoice.id),
+                "invoice_number": invoice.invoice_number,
+            },
+        },
+    )
+    invoice.razorpay_payment_link_id = link_resp.get("id")
+    invoice.razorpay_payment_link_url = link_resp.get("short_url")
+    db.commit()
+    return invoice.razorpay_payment_link_url
+
+
 def calculate_gst_for_item(item: InvoiceItem, is_interstate: bool, pricing_mode: str = "exclusive"):
-    """Calculate GST amounts for an invoice item (exclusive or inclusive)."""
+    """Calculate GST amounts & net purchase cost for an invoice item (supports per-item GST-inclusive flags)."""
     qty = float(item.quantity or 0.0)
     selling_price = float(item.selling_price or 0.0)
+    purchase_price = float(item.purchase_price or 0.0)
     supply_nature = _normalize_supply_nature(getattr(item, "supply_nature", "Taxable"))
     item.supply_nature = supply_nature
 
@@ -140,18 +203,27 @@ def calculate_gst_for_item(item: InvoiceItem, is_interstate: bool, pricing_mode:
         item.gst_rate = 0.0
 
     gst_rate = float(item.gst_rate or 0.0)
-    gross_amount = qty * selling_price
+    selling_inclusive = bool(getattr(item, "selling_gst_inclusive", False)) or (pricing_mode == "inclusive")
+    purchase_inclusive = bool(getattr(item, "purchase_gst_inclusive", False))
 
-    if pricing_mode == "inclusive":
-        taxable = gross_amount / (1.0 + gst_rate / 100.0) if gst_rate > 0 else gross_amount
+    gross_selling = qty * selling_price
+    if selling_inclusive and gst_rate > 0:
+        taxable = gross_selling / (1.0 + gst_rate / 100.0)
     else:
-        taxable = gross_amount
+        taxable = gross_selling
 
-    item.amount = taxable
+    gross_purchase = qty * purchase_price
+    if purchase_inclusive and gst_rate > 0:
+        net_purchase_cost = gross_purchase / (1.0 + gst_rate / 100.0)
+    else:
+        net_purchase_cost = gross_purchase
+
+    item.amount = round(taxable, 2)
+    item.item_purchase_cost = round(net_purchase_cost, 2)
 
     if is_interstate:
         item.igst_rate = gst_rate
-        item.igst_amount = taxable * (gst_rate / 100.0)
+        item.igst_amount = round(item.amount * (gst_rate / 100.0), 2)
         item.cgst_rate = 0.0
         item.cgst_amount = 0.0
         item.sgst_rate = 0.0
@@ -159,14 +231,15 @@ def calculate_gst_for_item(item: InvoiceItem, is_interstate: bool, pricing_mode:
     else:
         half_gst = gst_rate / 2.0
         item.cgst_rate = half_gst
-        item.cgst_amount = taxable * (half_gst / 100.0)
+        item.cgst_amount = round(item.amount * (half_gst / 100.0), 2)
         item.sgst_rate = half_gst
-        item.sgst_amount = taxable * (half_gst / 100.0)
+        item.sgst_amount = round(item.amount * (half_gst / 100.0), 2)
         item.igst_rate = 0.0
         item.igst_amount = 0.0
 
-    item.total_tax = item.cgst_amount + item.sgst_amount + item.igst_amount
-    item.total_amount = item.amount + item.total_tax
+    item.total_tax = round(item.cgst_amount + item.sgst_amount + item.igst_amount, 2)
+    item.total_amount = round(item.amount + item.total_tax, 2)
+    item.item_profit = round(item.amount - item.item_purchase_cost, 2)
 
 
 def _adjust_catalog_stock_for_invoice(db: Session, invoice: Invoice, deduct: bool) -> None:
@@ -226,13 +299,13 @@ def generate_note_number(db: Session, note_type: str) -> str:
 
 def calculate_invoice_totals(invoice: Invoice):
     """Calculate all financial totals for an invoice or quotation."""
-    invoice.subtotal_selling = sum(float(item.amount or 0.0) for item in invoice.items)
-    invoice.subtotal_purchase = sum(float(item.item_purchase_cost or 0.0) for item in invoice.items)
+    invoice.subtotal_selling = round(sum(float(item.amount or 0.0) for item in invoice.items), 2)
+    invoice.subtotal_purchase = round(sum(float(item.item_purchase_cost or 0.0) for item in invoice.items), 2)
 
-    invoice.total_cgst = sum(float(item.cgst_amount or 0.0) for item in invoice.items)
-    invoice.total_sgst = sum(float(item.sgst_amount or 0.0) for item in invoice.items)
-    invoice.total_igst = sum(float(item.igst_amount or 0.0) for item in invoice.items)
-    invoice.total_tax = invoice.total_cgst + invoice.total_sgst + invoice.total_igst
+    invoice.total_cgst = round(sum(float(item.cgst_amount or 0.0) for item in invoice.items), 2)
+    invoice.total_sgst = round(sum(float(item.sgst_amount or 0.0) for item in invoice.items), 2)
+    invoice.total_igst = round(sum(float(item.igst_amount or 0.0) for item in invoice.items), 2)
+    invoice.total_tax = round(invoice.total_cgst + invoice.total_sgst + invoice.total_igst, 2)
 
     labour = float(invoice.labour_charges or 0.0)
     courier = float(invoice.courier_charges or 0.0)
@@ -240,22 +313,23 @@ def calculate_invoice_totals(invoice: Invoice):
     discount = float(invoice.discount_amount or 0.0)
     round_off = float(invoice.round_off or 0.0)
 
-    invoice.grand_total = (
+    invoice.grand_total = round(
         invoice.subtotal_selling
         + invoice.total_tax
         - discount
         + labour
         + courier
         + extra
-        + round_off
+        + round_off,
+        2,
     )
 
-    invoice.total_purchase_cost = invoice.subtotal_purchase + labour + courier + extra
-    invoice.gross_profit = invoice.subtotal_selling - invoice.subtotal_purchase
-    invoice.net_profit = invoice.grand_total - invoice.total_tax - invoice.total_purchase_cost
+    invoice.total_purchase_cost = round(invoice.subtotal_purchase + labour + courier + extra, 2)
+    invoice.gross_profit = round(invoice.subtotal_selling - invoice.subtotal_purchase, 2)
+    invoice.net_profit = round(invoice.grand_total - invoice.total_tax - invoice.total_purchase_cost, 2)
 
     if invoice.grand_total > 0:
-        invoice.profit_margin_pct = (invoice.net_profit / invoice.grand_total) * 100.0
+        invoice.profit_margin_pct = round((invoice.net_profit / invoice.grand_total) * 100.0, 2)
     else:
         invoice.profit_margin_pct = 0.0
 
@@ -325,6 +399,7 @@ def create_invoice(invoice_data: dict, db: Session = Depends(get_db)):
     invoice_number = invoice_data.get("invoice_number") or generate_invoice_number(db, doc_type)
     seller_state = settings.default_state or settings.state or ""
     pos = invoice_data.get("place_of_supply") or customer.state or seller_state
+    default_mode = "inclusive" if getattr(settings, "default_selling_gst_inclusive", False) else "exclusive"
 
     invoice = Invoice(
         doc_type=doc_type,
@@ -343,7 +418,7 @@ def create_invoice(invoice_data: dict, db: Session = Depends(get_db)):
         customer_pincode=customer.pincode,
         place_of_supply=pos,
         is_interstate=bool(invoice_data.get("is_interstate", bool(seller_state and customer.state and customer.state != seller_state))),
-        pricing_mode=invoice_data.get("pricing_mode", "exclusive"),
+        pricing_mode=invoice_data.get("pricing_mode", default_mode),
         reverse_charge=bool(invoice_data.get("reverse_charge", False)) if doc_type == "INVOICE" else False,
         discount_type=invoice_data.get("discount_type", "flat"),
         discount_value=float(invoice_data.get("discount_value", 0.0) or 0.0),
@@ -359,6 +434,7 @@ def create_invoice(invoice_data: dict, db: Session = Depends(get_db)):
     db.add(invoice)
     db.flush()
 
+    default_purch_incl = bool(getattr(settings, "default_purchase_gst_inclusive", False))
     items_data = invoice_data.get("items", [])
     for item_data in items_data:
         qty = float(item_data.get("quantity", 1.0) or 0.0)
@@ -366,6 +442,17 @@ def create_invoice(invoice_data: dict, db: Session = Depends(get_db)):
         selling_price = float(item_data.get("selling_price", 0.0) or 0.0)
         supply_nature = _normalize_supply_nature(item_data.get("supply_nature"))
         gst_rate = 0.0 if supply_nature != "Taxable" else float(item_data.get("gst_rate", 18.0) or 0.0)
+        warranty_unit = _normalize_warranty_unit(item_data.get("warranty_unit"))
+        selling_incl = bool(
+            item_data["selling_gst_inclusive"]
+            if "selling_gst_inclusive" in item_data
+            else (invoice.pricing_mode == "inclusive")
+        )
+        purchase_incl = bool(
+            item_data["purchase_gst_inclusive"]
+            if "purchase_gst_inclusive" in item_data
+            else default_purch_incl
+        )
 
         item = InvoiceItem(
             invoice_id=invoice.id,
@@ -374,10 +461,13 @@ def create_invoice(invoice_data: dict, db: Session = Depends(get_db)):
             hsn_sac=item_data.get("hsn_sac"),
             serial_number=(item_data.get("serial_number") or "").strip() or None,
             warranty_months=max(0, int(item_data.get("warranty_months") or 0)),
+            warranty_unit=warranty_unit,
             quantity=qty,
             unit=item_data.get("unit", "PCS"),
             purchase_price=purchase_price,
             selling_price=selling_price,
+            purchase_gst_inclusive=purchase_incl,
+            selling_gst_inclusive=selling_incl,
             gst_rate=gst_rate,
             supply_nature=supply_nature,
             amount=selling_price * qty,
@@ -385,7 +475,6 @@ def create_invoice(invoice_data: dict, db: Session = Depends(get_db)):
         )
 
         calculate_gst_for_item(item, invoice.is_interstate, invoice.pricing_mode)
-        item.item_profit = item.amount - item.item_purchase_cost
         db.add(item)
 
     db.flush()
@@ -492,9 +581,41 @@ def get_invoice(invoice_id: int, db: Session = Depends(get_db)):
     }
 
 
+@router.post("/{invoice_id}/payment-link", response_model=dict)
+def create_payment_link(invoice_id: int, db: Session = Depends(get_db)):
+    """Create a Razorpay Payment Link for remote email/WhatsApp payments above NPCI's ₹2,000 gallery QR cap."""
+    invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    if _normalize_doc_type(getattr(invoice, "doc_type", "INVOICE")) == "QUOTATION":
+        raise HTTPException(status_code=400, detail="Convert this quotation to a Tax Invoice before collecting payment")
+
+    amount_due = float(invoice.outstanding_amount or 0.0)
+    if amount_due <= 0 and float(invoice.paid_amount or 0.0) == 0:
+        amount_due = float(invoice.grand_total or 0.0)
+    if amount_due <= 0 or invoice.status == InvoiceStatus.PAID:
+        return {"paid": True, "amount_due": 0.0, "payment_link_url": None}
+
+    settings = db.query(BusinessSettings).first()
+    if not settings or not (settings.razorpay_key_id or "").strip() or not (settings.razorpay_key_secret or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Add your Razorpay Key ID & Secret in Settings -> Business & Bank to generate Payment Links (no ₹2,000 cap).",
+        )
+
+    short_url = _create_or_get_razorpay_payment_link(invoice, amount_due, settings, db)
+    return {
+        "paid": False,
+        "amount_due": round(amount_due, 2),
+        "invoice_number": invoice.invoice_number,
+        "payment_link_id": invoice.razorpay_payment_link_id,
+        "payment_link_url": short_url,
+    }
+
+
 @router.post("/{invoice_id}/payment-qr", response_model=dict)
 def generate_payment_qr(invoice_id: int, payload: Optional[dict] = None, db: Session = Depends(get_db)):
-    """Create a standalone Payment QR (Razorpay Dynamic QR if configured in Settings, else free Shop UPI QR)."""
+    """Create a standalone Payment QR (Razorpay Dynamic QR if configured, else free Shop UPI QR) with NPCI ₹2,000 guard."""
     invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
@@ -519,6 +640,7 @@ def generate_payment_qr(invoice_id: int, payload: Optional[dict] = None, db: Ses
     rzp_secret = (settings.razorpay_key_secret if settings else "" or "").strip()
     upi_id = (settings.upi_id if settings else "" or "").strip()
     requested_mode = str((payload or {}).get("mode") or "auto").lower()
+    exceeds_gallery_limit = amount_due > NPCI_GALLERY_UPI_LIMIT
 
     if requested_mode != "upi" and rzp_key and rzp_secret:
         try:
@@ -551,6 +673,9 @@ def generate_payment_qr(invoice_id: int, payload: Optional[dict] = None, db: Ses
                 "invoice_number": invoice.invoice_number,
                 "razorpay_qr_id": invoice.razorpay_qr_id,
                 "image_url": invoice.razorpay_qr_url,
+                "payment_link_url": invoice.razorpay_payment_link_url,
+                "exceeds_gallery_upi_limit": exceeds_gallery_limit,
+                "has_razorpay": True,
                 "auto_polling": True,
             }
         except HTTPException as exc:
@@ -579,13 +704,16 @@ def generate_payment_qr(invoice_id: int, payload: Optional[dict] = None, db: Ses
         "upi_id": upi_id,
         "upi_uri": upi_uri,
         "qr_svg": svg_str,
+        "payment_link_url": invoice.razorpay_payment_link_url,
+        "exceeds_gallery_upi_limit": exceeds_gallery_limit,
+        "has_razorpay": bool(rzp_key and rzp_secret),
         "auto_polling": False,
     }
 
 
 @router.get("/{invoice_id}/payment-qr/status", response_model=dict)
 def check_payment_qr_status(invoice_id: int, db: Session = Depends(get_db)):
-    """Check invoice payment status; if Razorpay QR is active, poll Razorpay and auto-mark Paid."""
+    """Check invoice payment status; poll Razorpay QR and/or Payment Link and auto-mark Paid."""
     invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
@@ -602,71 +730,107 @@ def check_payment_qr_status(invoice_id: int, db: Session = Depends(get_db)):
     rzp_key = (settings.razorpay_key_id if settings else "" or "").strip()
     rzp_secret = (settings.razorpay_key_secret if settings else "" or "").strip()
 
-    if invoice.razorpay_qr_id and rzp_key and rzp_secret:
-        qr_info = _razorpay_request(
-            "GET",
-            f"/payments/qr_codes/{invoice.razorpay_qr_id}",
-            rzp_key,
-            rzp_secret,
-        )
-        received_paise = int(qr_info.get("payments_amount_received") or 0)
-        received_count = int(qr_info.get("payments_count_received") or 0)
-        if qr_info.get("close_reason") == "paid" or received_count > 0 or received_paise > 0:
-            pay_ref = invoice.razorpay_qr_id
-            pay_amount = round(received_paise / 100.0, 2) if received_paise > 0 else float(invoice.outstanding_amount or 0.0)
-
-            try:
-                payments_list = _razorpay_request(
-                    "GET",
-                    f"/payments/qr_codes/{invoice.razorpay_qr_id}/payments?count=5",
-                    rzp_key,
-                    rzp_secret,
-                )
-                items = payments_list.get("items") or []
-                if items:
-                    first_p = items[0]
-                    pay_ref = (
-                        first_p.get("acquirer_data", {}).get("rrn")
-                        or first_p.get("id")
-                        or pay_ref
-                    )
-                    if first_p.get("amount"):
-                        pay_amount = round(int(first_p["amount"]) / 100.0, 2)
-            except Exception:
-                pass
-
-            existing_pay = (
-                db.query(InvoicePayment)
-                .filter(
-                    InvoicePayment.invoice_id == invoice.id,
-                    InvoicePayment.reference_number == pay_ref,
-                )
-                .first()
+    if rzp_key and rzp_secret:
+        # 1. Check Razorpay Dynamic QR
+        if invoice.razorpay_qr_id:
+            qr_info = _razorpay_request(
+                "GET",
+                f"/payments/qr_codes/{invoice.razorpay_qr_id}",
+                rzp_key,
+                rzp_secret,
             )
-            if not existing_pay and pay_amount > 0:
-                db.add(
-                    InvoicePayment(
-                        invoice_id=invoice.id,
-                        payment_date=date.today(),
-                        amount=pay_amount,
-                        payment_mode="UPI (Razorpay QR)",
-                        reference_number=pay_ref,
-                        notes="Auto-verified via Razorpay Dynamic QR",
+            received_paise = int(qr_info.get("payments_amount_received") or 0)
+            received_count = int(qr_info.get("payments_count_received") or 0)
+            if qr_info.get("close_reason") == "paid" or received_count > 0 or received_paise > 0:
+                pay_ref = invoice.razorpay_qr_id
+                pay_amount = round(received_paise / 100.0, 2) if received_paise > 0 else float(invoice.outstanding_amount or 0.0)
+                try:
+                    payments_list = _razorpay_request(
+                        "GET",
+                        f"/payments/qr_codes/{invoice.razorpay_qr_id}/payments?count=5",
+                        rzp_key,
+                        rzp_secret,
                     )
-                )
-                invoice.paid_amount = float(invoice.paid_amount or 0.0) + pay_amount
-                invoice.outstanding_amount = max(0.0, float(invoice.grand_total or 0.0) - invoice.paid_amount)
-                update_invoice_status(invoice)
-                db.commit()
-                db.refresh(invoice)
+                    items = payments_list.get("items") or []
+                    if items:
+                        first_p = items[0]
+                        pay_ref = first_p.get("acquirer_data", {}).get("rrn") or first_p.get("id") or pay_ref
+                        if first_p.get("amount"):
+                            pay_amount = round(int(first_p["amount"]) / 100.0, 2)
+                except Exception:
+                    pass
 
-            return {
-                "paid": invoice.status == InvoiceStatus.PAID or float(invoice.outstanding_amount or 0.0) <= 0,
-                "status": invoice.status,
-                "paid_amount": float(invoice.paid_amount or 0.0),
-                "outstanding_amount": float(invoice.outstanding_amount or 0.0),
-                "reference_number": pay_ref,
-            }
+                existing_pay = (
+                    db.query(InvoicePayment)
+                    .filter(InvoicePayment.invoice_id == invoice.id, InvoicePayment.reference_number == pay_ref)
+                    .first()
+                )
+                if not existing_pay and pay_amount > 0:
+                    db.add(
+                        InvoicePayment(
+                            invoice_id=invoice.id,
+                            payment_date=date.today(),
+                            amount=pay_amount,
+                            payment_mode="UPI (Razorpay QR)",
+                            reference_number=pay_ref,
+                            notes="Auto-verified via Razorpay Dynamic QR",
+                        )
+                    )
+                    invoice.paid_amount = float(invoice.paid_amount or 0.0) + pay_amount
+                    invoice.outstanding_amount = max(0.0, float(invoice.grand_total or 0.0) - invoice.paid_amount)
+                    update_invoice_status(invoice)
+                    db.commit()
+                    db.refresh(invoice)
+
+                return {
+                    "paid": invoice.status == InvoiceStatus.PAID or float(invoice.outstanding_amount or 0.0) <= 0,
+                    "status": invoice.status,
+                    "paid_amount": float(invoice.paid_amount or 0.0),
+                    "outstanding_amount": float(invoice.outstanding_amount or 0.0),
+                    "reference_number": pay_ref,
+                }
+
+        # 2. Check Razorpay Payment Link
+        if invoice.razorpay_payment_link_id:
+            link_info = _razorpay_request(
+                "GET",
+                f"/payment_links/{invoice.razorpay_payment_link_id}",
+                rzp_key,
+                rzp_secret,
+            )
+            amount_paid_paise = int(link_info.get("amount_paid") or 0)
+            if link_info.get("status") == "paid" or amount_paid_paise > 0:
+                pay_ref = invoice.razorpay_payment_link_id
+                pay_amount = round(amount_paid_paise / 100.0, 2) if amount_paid_paise > 0 else float(invoice.outstanding_amount or 0.0)
+                existing_pay = (
+                    db.query(InvoicePayment)
+                    .filter(InvoicePayment.invoice_id == invoice.id, InvoicePayment.reference_number == pay_ref)
+                    .first()
+                )
+                if not existing_pay and pay_amount > 0:
+                    db.add(
+                        InvoicePayment(
+                            invoice_id=invoice.id,
+                            payment_date=date.today(),
+                            amount=pay_amount,
+                            payment_mode="Razorpay Payment Link",
+                            reference_number=pay_ref,
+                            notes="Auto-verified via Razorpay Payment Link",
+                        )
+                    )
+                    invoice.paid_amount = float(invoice.paid_amount or 0.0) + pay_amount
+                    invoice.outstanding_amount = max(0.0, float(invoice.grand_total or 0.0) - invoice.paid_amount)
+                    update_invoice_status(invoice)
+                    db.commit()
+                    db.refresh(invoice)
+
+                return {
+                    "paid": invoice.status == InvoiceStatus.PAID or float(invoice.outstanding_amount or 0.0) <= 0,
+                    "status": invoice.status,
+                    "paid_amount": float(invoice.paid_amount or 0.0),
+                    "outstanding_amount": float(invoice.outstanding_amount or 0.0),
+                    "reference_number": pay_ref,
+                }
 
     return {
         "paid": False,
@@ -678,7 +842,7 @@ def check_payment_qr_status(invoice_id: int, db: Session = Depends(get_db)):
 
 @router.post("/{invoice_id}/send-email", response_model=dict)
 def send_invoice_or_qr_email(invoice_id: int, payload: dict, db: Session = Depends(get_db)):
-    """Send either a Payment QR Request (mode='qr') or clean Paid Invoice PDF (mode='invoice') via Gmail App Password."""
+    """Send Payment Request (with Payment Link for >₹2,000) or clean PDF Invoice (Color/B&W + Logo toggle)."""
     invoice = db.query(Invoice).options(joinedload(Invoice.items)).filter(Invoice.id == invoice_id).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
@@ -710,12 +874,53 @@ def send_invoice_or_qr_email(invoice_id: int, payload: dict, db: Session = Depen
     if send_mode == "qr":
         amount_due = float(invoice.outstanding_amount or 0.0) or float(invoice.grand_total or 0.0)
         msg["Subject"] = f"Payment Request for {invoice.invoice_number} — ₹{amount_due:,.2f} ({biz_name})"
-        msg.set_content(
-            f"Dear {invoice.customer_name},\n\n"
-            f"Please scan the attached QR code to pay ₹{amount_due:,.2f} for {invoice.invoice_number}.\n"
-            f"Once payment is received, we will send your clean GST Invoice.\n\n"
-            f"Thank you,\n{biz_name}"
-        )
+
+        payment_link_url = None
+        if amount_due > NPCI_GALLERY_UPI_LIMIT and settings:
+            try:
+                payment_link_url = _create_or_get_razorpay_payment_link(invoice, amount_due, settings, db)
+            except Exception:
+                payment_link_url = invoice.razorpay_payment_link_url
+
+        upi_id = (settings.upi_id if settings else "" or "").strip()
+        bank_lines = []
+        if settings and settings.bank_account_number:
+            bank_lines.append(f"Bank: {settings.bank_name} ({settings.bank_branch})")
+            bank_lines.append(f"Account Name: {settings.bank_account_name}")
+            bank_lines.append(f"Account No: {settings.bank_account_number}")
+            bank_lines.append(f"IFSC: {settings.bank_ifsc}")
+
+        body_lines = [
+            f"Dear {invoice.customer_name},",
+            "",
+            f"Please complete the payment of ₹{amount_due:,.2f} for {invoice.invoice_number}.",
+        ]
+
+        if payment_link_url:
+            body_lines.extend([
+                "",
+                f"Direct Online Payment Link (Recommended for amounts above ₹2,000 — UPI / Cards / NetBanking):",
+                payment_link_url,
+            ])
+        elif amount_due > NPCI_GALLERY_UPI_LIMIT:
+            body_lines.extend([
+                "",
+                "Note: Per NPCI UPI rules, scanning a QR image from your phone gallery is capped at ₹2,000.",
+                "To pay the full amount smoothly, please pay directly to our UPI ID or Bank Account below (or scan the QR from another screen):",
+            ])
+
+        if upi_id:
+            body_lines.extend(["", f"Shop UPI ID: {upi_id}"])
+        if bank_lines:
+            body_lines.extend(["", "Bank Transfer (IMPS / NEFT):"] + bank_lines)
+
+        body_lines.extend([
+            "",
+            "Once payment is received, we will email your clean GST Invoice.",
+            "",
+            f"Thank you,\n{biz_name}",
+        ])
+        msg.set_content("\n".join(body_lines))
 
         attached = False
         qr_png_b64 = (payload.get("qr_png_base64") or "").strip()
@@ -748,9 +953,9 @@ def send_invoice_or_qr_email(invoice_id: int, payload: dict, db: Session = Depen
             except Exception:
                 pass
 
-        if not attached and settings and (settings.upi_id or "").strip():
+        if not attached and upi_id:
             svg_str, _ = generate_upi_qr_svg(
-                settings.upi_id,
+                upi_id,
                 biz_name,
                 amount_due,
                 f"Bill {invoice.invoice_number}",
@@ -775,7 +980,9 @@ def send_invoice_or_qr_email(invoice_id: int, payload: dict, db: Session = Depen
             f"Thank you for your business!\n{biz_name}"
         )
 
-        pdf_path = generate_invoice_pdf(invoice, invoice.items or [])
+        color_mode = payload.get("color_mode")
+        show_logo = payload.get("show_logo")
+        pdf_path = generate_invoice_pdf(invoice, invoice.items or [], color_mode=color_mode, show_logo=show_logo)
         with open(pdf_path, "rb") as f:
             pdf_bytes = f.read()
         msg.add_attachment(
@@ -856,17 +1063,19 @@ def convert_quotation_to_invoice(invoice_id: int, db: Session = Depends(get_db))
             hsn_sac=q_item.hsn_sac,
             serial_number=q_item.serial_number,
             warranty_months=int(getattr(q_item, "warranty_months", 0) or 0),
+            warranty_unit=_normalize_warranty_unit(getattr(q_item, "warranty_unit", "months")),
             quantity=float(q_item.quantity or 1.0),
             unit=q_item.unit or "PCS",
             purchase_price=float(q_item.purchase_price or 0.0),
             selling_price=float(q_item.selling_price or 0.0),
+            purchase_gst_inclusive=bool(getattr(q_item, "purchase_gst_inclusive", False)),
+            selling_gst_inclusive=bool(getattr(q_item, "selling_gst_inclusive", False)),
             gst_rate=float(q_item.gst_rate or 0.0),
             supply_nature=q_item.supply_nature or "Taxable",
             amount=float(q_item.amount or 0.0),
             item_purchase_cost=float(q_item.item_purchase_cost or 0.0),
         )
         calculate_gst_for_item(item, new_inv.is_interstate, new_inv.pricing_mode)
-        item.item_profit = item.amount - item.item_purchase_cost
         db.add(item)
 
     db.flush()
@@ -920,10 +1129,15 @@ def update_invoice(invoice_id: int, invoice_data: dict, db: Session = Depends(ge
                 filtered_item["gst_rate"] = 0.0
             filtered_item["serial_number"] = (filtered_item.get("serial_number") or "").strip() or None
             filtered_item["warranty_months"] = max(0, int(filtered_item.get("warranty_months") or 0))
+            filtered_item["warranty_unit"] = _normalize_warranty_unit(filtered_item.get("warranty_unit"))
+            filtered_item["selling_gst_inclusive"] = bool(
+                filtered_item["selling_gst_inclusive"]
+                if "selling_gst_inclusive" in filtered_item
+                else (invoice.pricing_mode == "inclusive")
+            )
+            filtered_item["purchase_gst_inclusive"] = bool(filtered_item.get("purchase_gst_inclusive", False))
             item = InvoiceItem(invoice_id=invoice_id, **filtered_item)
-            item.item_purchase_cost = float(item.purchase_price or 0.0) * float(item.quantity or 0.0)
             calculate_gst_for_item(item, invoice.is_interstate, invoice.pricing_mode)
-            item.item_profit = item.amount - item.item_purchase_cost
             db.add(item)
 
         db.flush()
@@ -1117,16 +1331,16 @@ def export_eway_bill_json(invoice_id: int, db: Session = Depends(get_db)):
     seller_name = (settings.business_name or "Business") if settings else "Business"
     seller_addr = (settings.address or "") if settings else ""
     seller_city = (settings.city or "") if settings else ""
-    seller_state = (settings.state or "Maharashtra") if settings else "Maharashtra"
-    seller_pin_raw = "".join(ch for ch in (settings.pincode or "400001") if ch.isdigit()) if settings else "400001"
-    from_pin = int(seller_pin_raw[:6]) if seller_pin_raw else 400001
-    from_code, _ = get_pos_code(seller_gstin, seller_state, seller_state or "Maharashtra")
+    seller_state = (settings.state or "Uttar Pradesh") if settings else "Uttar Pradesh"
+    seller_pin_raw = "".join(ch for ch in (settings.pincode or "201009") if ch.isdigit()) if settings else "201009"
+    from_pin = int(seller_pin_raw[:6]) if seller_pin_raw else 201009
+    from_code, _ = get_pos_code(seller_gstin, seller_state, seller_state or "Uttar Pradesh")
 
     buyer_gstin = (invoice.customer_gstin or "").strip().upper() or "URP"
     to_code, _ = get_pos_code(
         buyer_gstin if buyer_gstin != "URP" else "",
         invoice.place_of_supply or invoice.customer_state,
-        seller_state or "Maharashtra",
+        seller_state or "Uttar Pradesh",
     )
     buyer_pin_raw = "".join(ch for ch in (invoice.customer_pincode or "") if ch.isdigit())
     to_pin = int(buyer_pin_raw[:6]) if buyer_pin_raw else from_pin
@@ -1167,16 +1381,16 @@ def export_eway_bill_json(invoice_id: int, db: Session = Depends(get_db)):
                 "fromAddr2": "",
                 "fromPlace": seller_city[:50],
                 "fromPincode": from_pin,
-                "fromStateCode": int(from_code) if from_code.isdigit() else 27,
-                "actFromStateCode": int(from_code) if from_code.isdigit() else 27,
+                "fromStateCode": int(from_code) if from_code.isdigit() else 9,
+                "actFromStateCode": int(from_code) if from_code.isdigit() else 9,
                 "toGstin": buyer_gstin,
                 "toTrdName": (invoice.customer_name or "Customer")[:100],
                 "toAddr1": (invoice.customer_address or invoice.customer_city or "")[:120],
                 "toAddr2": "",
                 "toPlace": (invoice.customer_city or invoice.place_of_supply or "")[:50],
                 "toPincode": to_pin,
-                "toStateCode": int(to_code) if to_code.isdigit() else 27,
-                "actToStateCode": int(to_code) if to_code.isdigit() else 27,
+                "toStateCode": int(to_code) if to_code.isdigit() else 9,
+                "actToStateCode": int(to_code) if to_code.isdigit() else 9,
                 "transactionType": 1,
                 "totalValue": round(float(invoice.subtotal_selling or 0.0), 2),
                 "cgstValue": round(float(invoice.total_cgst or 0.0), 2),

@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from config import settings
+from config import get_runtime_dir, is_vercel_env, settings
 from database import SessionLocal, engine, init_db
 from models import BackupLog, BusinessSettings
 from routers import (
@@ -24,18 +24,18 @@ from routers import (
     settings as settings_router,
 )
 
-# Ensure runtime directories exist on fresh installations
-os.makedirs("reports", exist_ok=True)
-os.makedirs("backups", exist_ok=True)
-os.makedirs("uploads", exist_ok=True)
+# Ensure writable runtime directories exist (uses /tmp on Vercel, local dirs on Windows)
+REPORTS_DIR = get_runtime_dir("reports")
+BACKUPS_DIR = get_runtime_dir("backups")
+UPLOADS_DIR = get_runtime_dir("uploads")
 
 # Initialize database tables and run column migrations on startup
 init_db()
 
 
 def run_auto_backup_if_due() -> None:
-    """Snapshot SQLite DB automatically on startup according to auto_backup_frequency and rotate old copies."""
-    if engine.url.get_backend_name() != "sqlite":
+    """Snapshot SQLite DB automatically on startup (desktop SQLite only)."""
+    if is_vercel_env() or engine.url.get_backend_name() != "sqlite":
         return
     db_path = engine.url.database
     if not db_path or db_path == ":memory:" or not os.path.exists(db_path):
@@ -64,7 +64,7 @@ def run_auto_backup_if_due() -> None:
         backup_dir = (
             bs.custom_backup_location.strip()
             if (bs and bs.custom_backup_location and bs.custom_backup_location.strip())
-            else os.path.abspath(settings.BACKUP_DIR or "./backups")
+            else os.path.abspath(settings.BACKUP_DIR or BACKUPS_DIR)
         )
         os.makedirs(backup_dir, exist_ok=True)
 
@@ -91,7 +91,6 @@ def run_auto_backup_if_due() -> None:
         )
         db.commit()
 
-        # Keep latest 15 auto backup files to avoid unbounded disk usage
         auto_files = sorted(
             [
                 os.path.join(backup_dir, f)
@@ -115,8 +114,8 @@ def run_auto_backup_if_due() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print(f"[Startup] {settings.APP_NAME} API Server starting...")
-    print(f"[Startup] Database URL: {engine.url}")
-    print(f"[Startup] Environment: {settings.APP_ENV}")
+    print(f"[Startup] Database backend: {engine.url.get_backend_name()}")
+    print(f"[Startup] Cloud/Vercel mode: {is_vercel_env()}")
     run_auto_backup_if_due()
     yield
     print("[Shutdown] Server shutting down gracefully...")
@@ -124,12 +123,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Scratch Computers API",
-    version="1.0.0",
+    version="1.1.0",
     description="Built For Budget Gamers - Business Management System",
     lifespan=lifespan,
 )
 
-# CORS for Electron frontend
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -138,7 +136,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+if os.path.isdir(UPLOADS_DIR):
+    app.mount("/uploads", StaticFiles(directory=UPLOADS_DIR), name="uploads")
 
 # Include routers
 app.include_router(auth.router, prefix="/api/v1/auth", tags=["Auth"])
@@ -157,6 +156,8 @@ def health_check():
     return {
         "status": "healthy",
         "app_name": settings.APP_NAME,
+        "db_engine": engine.url.get_backend_name(),
+        "cloud_mode": is_vercel_env(),
         "timestamp": datetime.datetime.utcnow().isoformat(),
     }
 

@@ -1,7 +1,9 @@
+import base64
+import io
 import os
 import sys
 from datetime import datetime
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 from urllib.parse import quote
 from xml.sax.saxutils import escape
 
@@ -15,6 +17,13 @@ from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+from config import get_runtime_dir
+
+try:
+    from PIL import Image as PILImage
+except Exception:
+    PILImage = None
 
 
 def _configure_fonts() -> Tuple[str, str, str]:
@@ -40,32 +49,62 @@ def _configure_fonts() -> Tuple[str, str, str]:
     return regular_font, bold_font, currency
 
 
-def _wrap_text(text: Optional[str], font_name: str, font_size: float = 8.0, leading: float = 10.0) -> Paragraph:
+def _wrap_text(
+    text: Optional[str],
+    font_name: str,
+    font_size: float = 8.0,
+    leading: float = 10.0,
+    align: int = 0,
+) -> Paragraph:
     """Create an XML-safe wrapped Paragraph for ReportLab table cells."""
     safe = escape(str(text or "")).replace("\n", "<br/>")
     style = ParagraphStyle(
-        name=f"Cell_{font_name}_{font_size}",
+        name=f"Cell_{font_name}_{font_size}_{align}",
         fontName=font_name,
         fontSize=font_size,
         leading=leading,
+        alignment=align,
     )
     return Paragraph(safe, style)
 
 
-def _wrap_item_cell(item, font_name: str, font_size: float = 8.0, leading: float = 10.0) -> Paragraph:
-    """Render item name plus optional Serial No. and Warranty months inside the description cell."""
+def format_warranty_label(warranty_months: int, warranty_unit: Optional[str] = "months") -> str:
+    """Format warranty clearly as Months or Years based on item selection."""
+    months = int(warranty_months or 0)
+    if months <= 0:
+        return ""
+    unit = (warranty_unit or "months").strip().lower()
+    if unit == "years":
+        years = months / 12.0
+        if years.is_integer():
+            yr_int = int(years)
+            return f"{yr_int} Year" if yr_int == 1 else f"{yr_int} Years"
+        return f"{years:g} Years"
+    return f"{months} Month" if months == 1 else f"{months} Months"
+
+
+def _wrap_item_cell(
+    item,
+    font_name: str,
+    font_size: float = 8.0,
+    leading: float = 10.0,
+    is_bw: bool = False,
+) -> Paragraph:
+    """Render item name plus optional Serial No. and Warranty (Months/Years) inside the description cell."""
     parts = [escape(str(item.item_name or ""))]
     meta = []
     serial = (getattr(item, "serial_number", None) or "").strip()
     warranty = int(getattr(item, "warranty_months", 0) or 0)
+    warranty_unit = getattr(item, "warranty_unit", "months") or "months"
     if serial:
         meta.append(f"S/N: {escape(serial)}")
     if warranty > 0:
-        meta.append(f"Warranty: {warranty}M")
+        meta.append(f"Warranty: {format_warranty_label(warranty, warranty_unit)}")
     if meta:
-        parts.append(f"<font size='7' color='#4B5563'>{' | '.join(meta)}</font>")
+        meta_color = "#111111" if is_bw else "#4B5563"
+        parts.append(f"<font size='7' color='{meta_color}'>{' | '.join(meta)}</font>")
     style = ParagraphStyle(
-        name=f"ItemCell_{font_name}_{font_size}",
+        name=f"ItemCell_{font_name}_{font_size}_{is_bw}",
         fontName=font_name,
         fontSize=font_size,
         leading=leading,
@@ -99,11 +138,16 @@ def generate_upi_qr_svg(
 
 
 def get_logo_path(settings_logo_url: Optional[str] = None) -> Optional[str]:
-    """Resolve uploaded logo or fallback bundled logo.png across dev and PyInstaller environments."""
+    """Resolve uploaded logo or fallback bundled logo.png across dev, PyInstaller, and Vercel."""
     if settings_logo_url and settings_logo_url.startswith("/uploads/"):
-        uploaded = os.path.join(".", settings_logo_url.lstrip("/"))
-        if os.path.exists(uploaded):
-            return uploaded
+        uploads_dir = get_runtime_dir("uploads")
+        uploaded_rel = os.path.basename(settings_logo_url)
+        for candidate in (
+            os.path.join(uploads_dir, uploaded_rel),
+            os.path.join(".", settings_logo_url.lstrip("/")),
+        ):
+            if os.path.exists(candidate):
+                return candidate
 
     logo_filename = "logo.png"
 
@@ -136,6 +180,48 @@ def get_logo_path(settings_logo_url: Optional[str] = None) -> Optional[str]:
         if os.path.exists(path):
             return path
     return None
+
+
+def _build_logo_flowable(settings, is_bw: bool = False) -> Optional[Image]:
+    """Load business logo from DB Data URI or filesystem; convert cleanly to B&W grayscale when is_bw=True."""
+    raw_bytes: Optional[bytes] = None
+    data_uri = (getattr(settings, "logo_data_uri", "") or "").strip()
+
+    if data_uri and "," in data_uri:
+        try:
+            raw_bytes = base64.b64decode(data_uri.split(",", 1)[1])
+        except Exception:
+            raw_bytes = None
+
+    logo_source: Optional[Union[str, io.BytesIO]] = None
+    if raw_bytes:
+        logo_source = io.BytesIO(raw_bytes)
+    else:
+        logo_path = get_logo_path(getattr(settings, "logo_url", ""))
+        if not logo_path:
+            return None
+        logo_source = logo_path
+
+    try:
+        if is_bw and PILImage is not None:
+            pil_img = PILImage.open(logo_source)
+            # Composite transparent PNGs onto white background before converting to grayscale
+            if pil_img.mode in ("RGBA", "LA") or (pil_img.mode == "P" and "transparency" in pil_img.info):
+                rgba = pil_img.convert("RGBA")
+                white_bg = PILImage.new("RGBA", rgba.size, (255, 255, 255, 255))
+                composed = PILImage.alpha_composite(white_bg, rgba).convert("L")
+            else:
+                composed = pil_img.convert("L")
+            bw_buf = io.BytesIO()
+            composed.save(bw_buf, format="PNG")
+            bw_buf.seek(0)
+            logo_img = Image(bw_buf, width=64 * mm, height=14 * mm, kind="proportional")
+        else:
+            logo_img = Image(logo_source, width=64 * mm, height=14 * mm, kind="proportional")
+        logo_img.hAlign = "LEFT"
+        return logo_img
+    except Exception:
+        return None
 
 
 def number_to_words_indian(num: float) -> str:
@@ -202,6 +288,7 @@ def get_business_settings():
                     "business_name": (settings.business_name or "").strip(),
                     "tagline": (getattr(settings, "tagline", "") or "").strip(),
                     "logo_url": (getattr(settings, "logo_url", "") or "").strip(),
+                    "logo_data_uri": (getattr(settings, "logo_data_uri", "") or "").strip(),
                     "address": (settings.address or "").strip(),
                     "city": (settings.city or "").strip(),
                     "state": (settings.state or "").strip(),
@@ -219,6 +306,8 @@ def get_business_settings():
                     "bank_branch": (getattr(settings, "bank_branch", "") or "").strip(),
                     "upi_id": (getattr(settings, "upi_id", "") or "").strip(),
                     "pdf_theme_color": (getattr(settings, "pdf_theme_color", "") or "#1E40AF").strip(),
+                    "pdf_color_mode": (getattr(settings, "pdf_color_mode", "") or "color").strip().lower(),
+                    "pdf_show_logo": bool(getattr(settings, "pdf_show_logo", True)),
                 },
             )()
     except Exception:
@@ -234,6 +323,7 @@ def get_business_settings():
             "business_name": "",
             "tagline": "",
             "logo_url": "",
+            "logo_data_uri": "",
             "address": "",
             "city": "",
             "state": "",
@@ -251,6 +341,8 @@ def get_business_settings():
             "bank_branch": "",
             "upi_id": "",
             "pdf_theme_color": "#1E40AF",
+            "pdf_color_mode": "color",
+            "pdf_show_logo": True,
         },
     )()
 
@@ -259,23 +351,58 @@ def _resolve_pos_display(gstin: Optional[str], state_name: Optional[str], defaul
     try:
         from routers.gst import get_pos_code
 
-        code, resolved_name = get_pos_code(gstin, state_name, default_state or "Maharashtra")
+        code, resolved_name = get_pos_code(gstin, state_name, default_state or "Uttar Pradesh")
         return f"{resolved_name} ({code})"
     except Exception:
         return f"{state_name or default_state} ({fallback_code})".strip()
 
 
-def generate_invoice_pdf(invoice, items) -> str:
-    """Generate clean GST-compliant Tax Invoice or Quotation PDF (no QR code embedded on invoice)."""
-    os.makedirs("reports", exist_ok=True)
+def _resolve_palette(settings, color_mode: Optional[str] = None):
+    mode = (color_mode or getattr(settings, "pdf_color_mode", "color") or "color").strip().lower()
+    is_bw = mode in ("bw", "b&w", "black_white", "monochrome", "grayscale")
+    if is_bw:
+        return {
+            "is_bw": True,
+            "title_color": colors.black,
+            "header_bg": colors.HexColor("#E5E7EB"),
+            "header_text": colors.black,
+            "grid_color": colors.black,
+            "summary_bg": colors.HexColor("#F3F4F6"),
+        }
+    accent = colors.HexColor(settings.pdf_theme_color or "#1E40AF")
+    return {
+        "is_bw": False,
+        "title_color": accent,
+        "header_bg": accent,
+        "header_text": colors.whitesmoke,
+        "grid_color": colors.grey,
+        "summary_bg": colors.HexColor("#F3F4F6"),
+    }
+
+
+def generate_invoice_pdf(
+    invoice,
+    items,
+    color_mode: Optional[str] = None,
+    show_logo: Optional[bool] = None,
+) -> str:
+    """Generate clean GST-compliant Tax Invoice or Quotation PDF (Color or B&W, optional Logo, separate GST & Amount columns)."""
+    reports_dir = get_runtime_dir("reports")
     safe_num = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in invoice.invoice_number)
     is_quotation = (getattr(invoice, "doc_type", "INVOICE") or "INVOICE").upper() == "QUOTATION"
     prefix_name = "quotation" if is_quotation else "invoice"
-    filename = f"reports/{prefix_name}_{safe_num}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
 
     font_reg, font_bold, curr = _configure_fonts()
     settings = get_business_settings()
-    accent = colors.HexColor(settings.pdf_theme_color or "#1E40AF")
+    palette = _resolve_palette(settings, color_mode)
+    is_bw = palette["is_bw"]
+    include_logo = settings.pdf_show_logo if show_logo is None else bool(show_logo)
+
+    mode_tag = "bw" if is_bw else "color"
+    filename = os.path.join(
+        reports_dir,
+        f"{prefix_name}_{safe_num}_{mode_tag}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf",
+    )
 
     doc = SimpleDocTemplate(
         filename,
@@ -288,15 +415,11 @@ def generate_invoice_pdf(invoice, items) -> str:
 
     story = []
 
-    logo_path = get_logo_path(settings.logo_url)
-    if logo_path:
-        try:
-            logo_img = Image(logo_path, width=64 * mm, height=14 * mm, kind="proportional")
-            logo_img.hAlign = "LEFT"
+    if include_logo:
+        logo_img = _build_logo_flowable(settings, is_bw=is_bw)
+        if logo_img:
             story.append(logo_img)
             story.append(Spacer(1, 6))
-        except Exception:
-            pass
 
     doc_title = f"QUOTATION / ESTIMATE: {invoice.invoice_number}" if is_quotation else f"TAX INVOICE: {invoice.invoice_number}"
     biz_title = settings.business_name or "Scratch Computers"
@@ -328,7 +451,7 @@ def generate_invoice_pdf(invoice, items) -> str:
         ("FONTSIZE", (0, 1), (-1, -1), 8.5),
         ("ALIGN", (0, 0), (0, -1), "LEFT"),
         ("ALIGN", (1, 0), (1, -1), "RIGHT"),
-        ("TEXTCOLOR", (0, 0), (0, 0), accent),
+        ("TEXTCOLOR", (0, 0), (0, 0), palette["title_color"]),
         ("LINEBELOW", (0, -1), (-1, -1), 1.5, colors.black),
         ("BOTTOMPADDING", (0, -1), (-1, -1), 6),
     ]))
@@ -360,7 +483,7 @@ def generate_invoice_pdf(invoice, items) -> str:
         ("FONTSIZE", (0, 0), (-1, -1), 8.5),
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("LINEABOVE", (0, 0), (-1, 0), 1, colors.black),
-        ("LINEBELOW", (0, 0), (-1, 0), 0.5, colors.grey),
+        ("LINEBELOW", (0, 0), (-1, 0), 0.5, palette["grid_color"]),
         ("LINEBELOW", (0, -1), (-1, -1), 1, colors.black),
         ("TOPPADDING", (0, 0), (-1, -1), 3),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
@@ -368,14 +491,21 @@ def generate_invoice_pdf(invoice, items) -> str:
     story.append(customer_table)
     story.append(Spacer(1, 10))
 
+    # Dedicated separated columns: Rate | Taxable Amt | GST % | GST Amt | Total Amt
     is_interstate = bool(invoice.is_interstate)
     if items:
-        if is_interstate:
-            headers = ["#", "Item / Serial & Warranty", "HSN/SAC", "Qty", "Unit", "Rate", "Taxable", "IGST (%+Amt)", "Total"]
-            col_widths = [7 * mm, 47 * mm, 17 * mm, 10 * mm, 11 * mm, 19 * mm, 22 * mm, 29 * mm, 23 * mm]
-        else:
-            headers = ["#", "Item / Serial & Warranty", "HSN/SAC", "Qty", "Unit", "Rate", "Taxable", "CGST", "SGST", "Total"]
-            col_widths = [7 * mm, 43 * mm, 16 * mm, 9 * mm, 10 * mm, 17 * mm, 20 * mm, 21 * mm, 21 * mm, 21 * mm]
+        headers = [
+            "#",
+            "Item / Serial & Warranty",
+            "HSN/SAC",
+            "Qty",
+            "Rate",
+            "Taxable Amt",
+            "GST %",
+            "IGST Amt" if is_interstate else "GST Amt (C+S)",
+            "Total Amt",
+        ]
+        col_widths = [7 * mm, 46 * mm, 16 * mm, 13 * mm, 18 * mm, 21 * mm, 12 * mm, 28 * mm, 24 * mm]
 
         data = [headers]
         for idx, item in enumerate(items, 1):
@@ -383,54 +513,53 @@ def generate_invoice_pdf(invoice, items) -> str:
             rate = float(item.selling_price or 0.0)
             taxable = float(item.amount or 0.0)
             total = float(getattr(item, "total_amount", 0.0) or 0.0)
+            gst_rate = float(getattr(item, "gst_rate", 0.0) or 0.0)
             cgst_rate = float(getattr(item, "cgst_rate", 0.0) or 0.0)
             cgst_amt = float(getattr(item, "cgst_amount", 0.0) or 0.0)
             sgst_rate = float(getattr(item, "sgst_rate", 0.0) or 0.0)
             sgst_amt = float(getattr(item, "sgst_amount", 0.0) or 0.0)
-            igst_rate = float(getattr(item, "igst_rate", 0.0) or 0.0)
             igst_amt = float(getattr(item, "igst_amount", 0.0) or 0.0)
 
-            item_desc = _wrap_item_cell(item, font_reg, 8.0, 10.0)
+            item_desc = _wrap_item_cell(item, font_reg, 8.0, 10.0, is_bw=is_bw)
             unit_label = (item.unit or "PCS").upper()
 
             if is_interstate:
-                data.append([
-                    str(idx),
-                    item_desc,
-                    item.hsn_sac or "-",
-                    f"{qty:g}",
-                    unit_label,
-                    f"{curr}{rate:.2f}",
-                    f"{curr}{taxable:.2f}",
-                    f"{igst_rate:.0f}% {curr}{igst_amt:.2f}",
-                    f"{curr}{total:.2f}",
-                ])
+                gst_amt_cell = f"{curr}{igst_amt:.2f}"
             else:
-                data.append([
-                    str(idx),
-                    item_desc,
-                    item.hsn_sac or "-",
-                    f"{qty:g}",
-                    unit_label,
-                    f"{curr}{rate:.2f}",
-                    f"{curr}{taxable:.2f}",
-                    f"{cgst_rate:g}% {curr}{cgst_amt:.2f}",
-                    f"{sgst_rate:g}% {curr}{sgst_amt:.2f}",
-                    f"{curr}{total:.2f}",
-                ])
+                gst_amt_cell = _wrap_text(
+                    f"C {cgst_rate:g}%: {curr}{cgst_amt:.2f}\nS {sgst_rate:g}%: {curr}{sgst_amt:.2f}",
+                    font_reg,
+                    7.2,
+                    9.0,
+                    align=2,
+                )
+
+            data.append([
+                str(idx),
+                item_desc,
+                item.hsn_sac or "-",
+                f"{qty:g} {unit_label}",
+                f"{curr}{rate:.2f}",
+                f"{curr}{taxable:.2f}",
+                f"{gst_rate:g}%",
+                gst_amt_cell,
+                f"{curr}{total:.2f}",
+            ])
 
         items_table = Table(data, colWidths=col_widths, repeatRows=1)
         items_table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), accent),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
+            ("BACKGROUND", (0, 0), (-1, 0), palette["header_bg"]),
+            ("TEXTCOLOR", (0, 0), (-1, 0), palette["header_text"]),
             ("FONTNAME", (0, 0), (-1, 0), font_bold),
             ("FONTNAME", (0, 1), (-1, -1), font_reg),
             ("FONTSIZE", (0, 0), (-1, -1), 8),
             ("ALIGN", (0, 0), (-1, 0), "CENTER"),
             ("ALIGN", (0, 1), (0, -1), "CENTER"),
-            ("ALIGN", (2, 1), (4, -1), "CENTER"),
-            ("ALIGN", (5, 1), (-1, -1), "RIGHT"),
-            ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+            ("ALIGN", (2, 1), (3, -1), "CENTER"),
+            ("ALIGN", (6, 1), (6, -1), "CENTER"),
+            ("ALIGN", (4, 1), (5, -1), "RIGHT"),
+            ("ALIGN", (7, 1), (-1, -1), "RIGHT"),
+            ("GRID", (0, 0), (-1, -1), 0.5, palette["grid_color"]),
             ("TOPPADDING", (0, 0), (-1, -1), 4),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -438,14 +567,14 @@ def generate_invoice_pdf(invoice, items) -> str:
         story.append(items_table)
         story.append(Spacer(1, 10))
 
-    summary_data = [["Taxable Value", f"{curr}{float(invoice.subtotal_selling or 0.0):.2f}"]]
+    summary_data = [["Taxable Amount", f"{curr}{float(invoice.subtotal_selling or 0.0):.2f}"]]
     if not is_interstate:
         summary_data.append(["CGST", f"{curr}{float(invoice.total_cgst or 0.0):.2f}"])
         summary_data.append(["SGST", f"{curr}{float(invoice.total_sgst or 0.0):.2f}"])
     else:
         summary_data.append(["IGST", f"{curr}{float(invoice.total_igst or 0.0):.2f}"])
 
-    summary_data.append(["Total Tax", f"{curr}{float(invoice.total_tax or 0.0):.2f}"])
+    summary_data.append(["Total GST", f"{curr}{float(invoice.total_tax or 0.0):.2f}"])
     if float(invoice.discount_amount or 0.0) > 0:
         summary_data.append(["Discount", f"(-) {curr}{float(invoice.discount_amount):.2f}"])
     if float(invoice.round_off or 0.0) != 0:
@@ -462,7 +591,7 @@ def generate_invoice_pdf(invoice, items) -> str:
         ("ALIGN", (0, 0), (-1, -1), "RIGHT"),
         ("FONTSIZE", (0, 0), (-1, -1), 9),
         ("LINEABOVE", (0, -1), (-1, -1), 1, colors.black),
-        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F3F4F6")),
+        ("BACKGROUND", (0, -1), (-1, -1), palette["summary_bg"]),
         ("TOPPADDING", (0, 0), (-1, -1), 4),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
     ]))
@@ -484,7 +613,6 @@ def generate_invoice_pdf(invoice, items) -> str:
     story.append(words_table)
     story.append(Spacer(1, 10))
 
-    # Bank Details (clean text only — no QR code embedded on invoice)
     has_bank = any([settings.bank_name, settings.bank_account_number, settings.bank_ifsc])
     if has_bank:
         bank_lines_left = []
@@ -533,29 +661,31 @@ def generate_invoice_pdf(invoice, items) -> str:
     return filename
 
 
-def generate_note_pdf(note, invoice=None) -> str:
+def generate_note_pdf(
+    note,
+    invoice=None,
+    color_mode: Optional[str] = None,
+    show_logo: Optional[bool] = None,
+) -> str:
     """Generate GST-compliant Credit Note or Debit Note PDF."""
-    os.makedirs("reports", exist_ok=True)
+    reports_dir = get_runtime_dir("reports")
     safe_num = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in note.note_number)
-    filename = f"reports/note_{safe_num}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+    filename = os.path.join(reports_dir, f"note_{safe_num}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf")
 
     font_reg, font_bold, curr = _configure_fonts()
     settings = get_business_settings()
-    accent = colors.HexColor(settings.pdf_theme_color or "#1E40AF")
+    palette = _resolve_palette(settings, color_mode)
+    include_logo = settings.pdf_show_logo if show_logo is None else bool(show_logo)
     title_label = "CREDIT NOTE" if note.note_type == "C" else "DEBIT NOTE"
 
     doc = SimpleDocTemplate(filename, pagesize=A4, rightMargin=28, leftMargin=28, topMargin=24, bottomMargin=24)
     story = []
 
-    logo_path = get_logo_path(settings.logo_url)
-    if logo_path:
-        try:
-            logo_img = Image(logo_path, width=64 * mm, height=14 * mm, kind="proportional")
-            logo_img.hAlign = "LEFT"
+    if include_logo:
+        logo_img = _build_logo_flowable(settings, is_bw=palette["is_bw"])
+        if logo_img:
             story.append(logo_img)
             story.append(Spacer(1, 6))
-        except Exception:
-            pass
 
     header_table = Table(
         [
@@ -573,7 +703,7 @@ def generate_note_pdf(note, invoice=None) -> str:
         ("FONTSIZE", (1, 0), (1, 0), 12),
         ("FONTSIZE", (0, 1), (-1, -1), 8.5),
         ("ALIGN", (1, 0), (1, -1), "RIGHT"),
-        ("TEXTCOLOR", (0, 0), (0, 0), accent),
+        ("TEXTCOLOR", (0, 0), (0, 0), palette["title_color"]),
         ("LINEBELOW", (0, -1), (-1, -1), 1.5, colors.black),
         ("BOTTOMPADDING", (0, -1), (-1, -1), 6),
     ]))
@@ -628,14 +758,14 @@ def generate_note_pdf(note, invoice=None) -> str:
 
     details_table = Table([tax_headers, tax_row], colWidths=widths)
     details_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), accent),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
+        ("BACKGROUND", (0, 0), (-1, 0), palette["header_bg"]),
+        ("TEXTCOLOR", (0, 0), (-1, 0), palette["header_text"]),
         ("FONTNAME", (0, 0), (-1, 0), font_bold),
         ("FONTNAME", (0, 1), (-1, -1), font_reg),
         ("FONTSIZE", (0, 0), (-1, -1), 9),
         ("ALIGN", (1, 1), (-1, -1), "RIGHT"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+        ("GRID", (0, 0), (-1, -1), 0.5, palette["grid_color"]),
         ("TOPPADDING", (0, 0), (-1, -1), 6),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
     ]))
@@ -670,9 +800,9 @@ def generate_note_pdf(note, invoice=None) -> str:
 
 def generate_thermal_receipt_pdf(invoice, items) -> str:
     """Generate clean 80mm thermal POS receipt PDF (no QR code embedded)."""
-    os.makedirs("reports", exist_ok=True)
+    reports_dir = get_runtime_dir("reports")
     safe_num = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in invoice.invoice_number)
-    filename = f"reports/thermal_{safe_num}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+    filename = os.path.join(reports_dir, f"thermal_{safe_num}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf")
 
     font_reg, font_bold, curr = _configure_fonts()
     settings = get_business_settings()
@@ -726,7 +856,7 @@ def generate_thermal_receipt_pdf(invoice, items) -> str:
     rows = [["Item", "Qty", "Rate", "Amt"]]
     for item in items or []:
         rows.append([
-            _wrap_item_cell(item, font_reg, 7.0, 8.5),
+            _wrap_item_cell(item, font_reg, 7.0, 8.5, is_bw=True),
             f"{float(item.quantity or 0):g}",
             f"{float(item.selling_price or 0):.0f}",
             f"{float(item.total_amount or 0):.2f}",
@@ -790,28 +920,30 @@ def generate_thermal_receipt_pdf(invoice, items) -> str:
     return filename
 
 
-def generate_customer_statement_pdf(customer, invoices) -> str:
+def generate_customer_statement_pdf(
+    customer,
+    invoices,
+    color_mode: Optional[str] = None,
+    show_logo: Optional[bool] = None,
+) -> str:
     """Generate a clean Customer Ledger / Account Statement PDF across all active invoices."""
-    os.makedirs("reports", exist_ok=True)
+    reports_dir = get_runtime_dir("reports")
     safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (customer.name or "Customer"))
-    filename = f"reports/statement_{safe_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+    filename = os.path.join(reports_dir, f"statement_{safe_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf")
 
     font_reg, font_bold, curr = _configure_fonts()
     settings = get_business_settings()
-    accent = colors.HexColor(settings.pdf_theme_color or "#1E40AF")
+    palette = _resolve_palette(settings, color_mode)
+    include_logo = settings.pdf_show_logo if show_logo is None else bool(show_logo)
 
     doc = SimpleDocTemplate(filename, pagesize=A4, rightMargin=28, leftMargin=28, topMargin=24, bottomMargin=24)
     story = []
 
-    logo_path = get_logo_path(settings.logo_url)
-    if logo_path:
-        try:
-            logo_img = Image(logo_path, width=64 * mm, height=14 * mm, kind="proportional")
-            logo_img.hAlign = "LEFT"
+    if include_logo:
+        logo_img = _build_logo_flowable(settings, is_bw=palette["is_bw"])
+        if logo_img:
             story.append(logo_img)
             story.append(Spacer(1, 6))
-        except Exception:
-            pass
 
     header_table = Table(
         [
@@ -828,7 +960,7 @@ def generate_customer_statement_pdf(customer, invoices) -> str:
         ("FONTSIZE", (1, 0), (1, 0), 11),
         ("FONTSIZE", (0, 1), (-1, -1), 8.5),
         ("ALIGN", (1, 0), (1, -1), "RIGHT"),
-        ("TEXTCOLOR", (0, 0), (0, 0), accent),
+        ("TEXTCOLOR", (0, 0), (0, 0), palette["title_color"]),
         ("LINEBELOW", (0, -1), (-1, -1), 1.5, colors.black),
         ("BOTTOMPADDING", (0, -1), (-1, -1), 6),
     ]))
@@ -880,16 +1012,16 @@ def generate_customer_statement_pdf(customer, invoices) -> str:
 
     ledger = Table(rows, colWidths=[10 * mm, 24 * mm, 36 * mm, 28 * mm, 29 * mm, 29 * mm, 29 * mm], repeatRows=1)
     ledger.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), accent),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
+        ("BACKGROUND", (0, 0), (-1, 0), palette["header_bg"]),
+        ("TEXTCOLOR", (0, 0), (-1, 0), palette["header_text"]),
         ("FONTNAME", (0, 0), (-1, 0), font_bold),
         ("FONTNAME", (0, 1), (-1, -2), font_reg),
         ("FONTNAME", (0, -1), (-1, -1), font_bold),
-        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F3F4F6")),
+        ("BACKGROUND", (0, -1), (-1, -1), palette["summary_bg"]),
         ("FONTSIZE", (0, 0), (-1, -1), 8.5),
         ("ALIGN", (0, 1), (0, -1), "CENTER"),
         ("ALIGN", (4, 0), (-1, -1), "RIGHT"),
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+        ("GRID", (0, 0), (-1, -1), 0.5, palette["grid_color"]),
         ("TOPPADDING", (0, 0), (-1, -1), 4),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
     ]))
@@ -901,8 +1033,8 @@ def generate_customer_statement_pdf(customer, invoices) -> str:
 
 def generate_sales_summary_pdf(data) -> str:
     """Generate sales summary PDF."""
-    os.makedirs("reports", exist_ok=True)
-    filename = f"reports/sales_summary_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+    reports_dir = get_runtime_dir("reports")
+    filename = os.path.join(reports_dir, f"sales_summary_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf")
     font_reg, font_bold, curr = _configure_fonts()
 
     doc = SimpleDocTemplate(filename, pagesize=A4)

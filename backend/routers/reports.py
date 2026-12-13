@@ -8,6 +8,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 
+from config import get_runtime_dir
 from database import get_db
 from generators.docx import generate_invoice_docx
 from generators.excel import generate_gst_excel, generate_purchase_excel, generate_sales_excel
@@ -524,19 +525,25 @@ def dashboard_overview(
 
 
 @router.get("/invoice/{invoice_id}/pdf", response_class=FileResponse)
-def download_invoice_pdf(invoice_id: int, db: Session = Depends(get_db)):
-    """Generate and download invoice or quotation PDF."""
+def download_invoice_pdf(
+    invoice_id: int,
+    color_mode: Optional[str] = Query(None, description="'color' or 'bw' (defaults to Settings)"),
+    show_logo: Optional[bool] = Query(None, description="Include business logo (defaults to Settings)"),
+    db: Session = Depends(get_db),
+):
+    """Generate and download invoice or quotation PDF (Color or Black & White, optional Logo)."""
     invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
 
     items = db.query(InvoiceItem).filter(InvoiceItem.invoice_id == invoice_id).all()
-    pdf_path = generate_invoice_pdf(invoice, items)
+    pdf_path = generate_invoice_pdf(invoice, items, color_mode=color_mode, show_logo=show_logo)
     prefix = "Quotation" if (getattr(invoice, "doc_type", "INVOICE") or "INVOICE").upper() == "QUOTATION" else "Invoice"
+    suffix = "_BW" if (color_mode or "").lower() in ("bw", "b&w", "black_white") else ""
     return FileResponse(
         pdf_path,
         media_type="application/pdf",
-        filename=f"{prefix}_{invoice.invoice_number}.pdf",
+        filename=f"{prefix}_{invoice.invoice_number}{suffix}.pdf",
     )
 
 
@@ -557,7 +564,12 @@ def download_invoice_thermal_pdf(invoice_id: int, db: Session = Depends(get_db))
 
 
 @router.get("/note/{note_id}/pdf", response_class=FileResponse)
-def download_note_pdf(note_id: int, db: Session = Depends(get_db)):
+def download_note_pdf(
+    note_id: int,
+    color_mode: Optional[str] = Query(None),
+    show_logo: Optional[bool] = Query(None),
+    db: Session = Depends(get_db),
+):
     """Generate and download Credit/Debit Note PDF."""
     note = db.query(CreditDebitNote).filter(CreditDebitNote.id == note_id).first()
     if not note:
@@ -567,7 +579,7 @@ def download_note_pdf(note_id: int, db: Session = Depends(get_db)):
     if note.invoice_id:
         invoice = db.query(Invoice).filter(Invoice.id == note.invoice_id).first()
 
-    pdf_path = generate_note_pdf(note, invoice)
+    pdf_path = generate_note_pdf(note, invoice, color_mode=color_mode, show_logo=show_logo)
     return FileResponse(
         pdf_path,
         media_type="application/pdf",
@@ -798,8 +810,8 @@ def export_gstr1_json(
 
     fp = end_date.strftime("%m%Y") if end_date else date.today().strftime("%m%Y")
     filename = f"GSTR1_{gstr1_data.get('gstin') or 'UNREGISTERED'}_{fp}.json"
-    os.makedirs("reports", exist_ok=True)
-    filepath = os.path.join("reports", filename)
+    reports_dir = get_runtime_dir("reports")
+    filepath = os.path.join(reports_dir, filename)
 
     with open(filepath, "w", encoding="utf-8") as f:
         json.dump(gstr1_data, f, indent=2)

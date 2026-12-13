@@ -5,7 +5,8 @@ import {
   Upload, Save, AlertCircle, CheckCircle2,
   Database, Trash2, RefreshCw, ShieldAlert, HardDrive,
   Lock, Unlock, KeyRound, Copy, Check, UserCheck, QrCode, Mail,
-  Palette, Sun, Moon, Cloud, CloudUpload, CloudDownload
+  Palette, Sun, Moon, Cloud, CloudUpload, CloudDownload,
+  Printer, Image as ImageIcon, X
 } from 'lucide-react'
 import { Button } from '../components/ui/Button'
 import { Card, CardHeader, CardTitle, CardContent } from '../components/ui/Card'
@@ -20,6 +21,7 @@ interface BusinessSettingsData {
   business_name: string
   tagline: string
   logo_url: string
+  logo_data_uri?: string
   address: string
   city: string
   state: string
@@ -45,6 +47,8 @@ interface BusinessSettingsData {
   razorpay_key_secret: string
   has_razorpay_secret?: boolean
   default_gst_rate: number
+  default_purchase_gst_inclusive: boolean
+  default_selling_gst_inclusive: boolean
   default_state: string
   invoice_prefix: string
   next_invoice_number: number
@@ -52,11 +56,15 @@ interface BusinessSettingsData {
   next_quotation_number: number
   invoice_terms: string
   pdf_theme_color: string
+  pdf_color_mode: 'color' | 'bw'
+  pdf_show_logo: boolean
   currency_symbol: string
   date_format: string
   auto_backup_enabled: boolean
   auto_backup_frequency: string
   custom_backup_location: string
+  cloud_mode?: boolean
+  db_engine?: string
 }
 
 interface BackupLogEntry {
@@ -72,6 +80,7 @@ interface BackupLogEntry {
 
 interface DatabaseStats {
   engine: string
+  cloud_mode?: boolean
   database_path: string
   file_size_bytes: number
   counts: {
@@ -88,6 +97,8 @@ interface DatabaseStats {
 }
 
 interface CloudSyncStatus {
+  cloud_mode?: boolean
+  db_engine?: string
   detected: boolean
   cloud_folder: string
   cloud_sync_enabled: boolean
@@ -125,6 +136,7 @@ const defaultSettings: BusinessSettingsData = {
   business_name: '',
   tagline: '',
   logo_url: '',
+  logo_data_uri: '',
   address: '',
   city: '',
   state: '',
@@ -150,6 +162,8 @@ const defaultSettings: BusinessSettingsData = {
   razorpay_key_secret: '',
   has_razorpay_secret: false,
   default_gst_rate: 18,
+  default_purchase_gst_inclusive: false,
+  default_selling_gst_inclusive: false,
   default_state: '',
   invoice_prefix: 'INV-',
   next_invoice_number: 1001,
@@ -157,11 +171,15 @@ const defaultSettings: BusinessSettingsData = {
   next_quotation_number: 1001,
   invoice_terms: '',
   pdf_theme_color: '#1E40AF',
+  pdf_color_mode: 'color',
+  pdf_show_logo: true,
   currency_symbol: '₹',
   date_format: 'DD/MM/YYYY',
   auto_backup_enabled: true,
   auto_backup_frequency: 'daily',
   custom_backup_location: '',
+  cloud_mode: false,
+  db_engine: 'sqlite',
 }
 
 function formatBytes(bytes: number): string {
@@ -281,6 +299,10 @@ export function Settings() {
         razorpay_key_secret: '',
         quotation_prefix: data.quotation_prefix || 'QT-',
         next_quotation_number: Number(data.next_quotation_number || 1001),
+        pdf_color_mode: data.pdf_color_mode === 'bw' ? 'bw' : 'color',
+        pdf_show_logo: data.pdf_show_logo !== false,
+        default_purchase_gst_inclusive: Boolean(data.default_purchase_gst_inclusive),
+        default_selling_gst_inclusive: Boolean(data.default_selling_gst_inclusive),
         currency_symbol: normalizeCurrency(data.currency_symbol),
       })
       if (data.smtp_email) {
@@ -414,6 +436,10 @@ export function Settings() {
         ...res.data,
         smtp_app_password: '',
         razorpay_key_secret: '',
+        pdf_color_mode: res.data?.pdf_color_mode === 'bw' ? 'bw' : 'color',
+        pdf_show_logo: res.data?.pdf_show_logo !== false,
+        default_purchase_gst_inclusive: Boolean(res.data?.default_purchase_gst_inclusive),
+        default_selling_gst_inclusive: Boolean(res.data?.default_selling_gst_inclusive),
         currency_symbol: normalizeCurrency(res.data?.currency_symbol ?? prev.currency_symbol),
       }))
       setSaveMessage('Settings saved successfully.')
@@ -439,6 +465,24 @@ export function Settings() {
       setSaveMessage(which === 'smtp' ? 'Stored Gmail App Password cleared.' : 'Stored Razorpay Secret cleared.')
     } catch (err: any) {
       alert(err.response?.data?.detail || 'Failed to clear secret')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleClearLogo = async () => {
+    try {
+      setSaving(true)
+      const res = await api.put('/settings', { clear_logo: true })
+      setFormData(prev => ({
+        ...prev,
+        ...res.data,
+        logo_url: '',
+        logo_data_uri: '',
+      }))
+      setSaveMessage('Business logo removed.')
+    } catch (err: any) {
+      alert(err.response?.data?.detail || 'Failed to remove logo')
     } finally {
       setSaving(false)
     }
@@ -583,6 +627,7 @@ export function Settings() {
 
   const handleLogoUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
     const payload = new FormData()
     payload.append('file', file)
@@ -590,8 +635,12 @@ export function Settings() {
       const res = await api.post('/settings/logo-upload', payload, {
         headers: { 'Content-Type': 'multipart/form-data' },
       })
-      updateField('logo_url', res.data.logo_url)
-      setSaveMessage('Logo uploaded successfully.')
+      setFormData(prev => ({
+        ...prev,
+        logo_url: res.data.logo_url || res.data.logo_data_uri || '',
+        logo_data_uri: res.data.logo_data_uri || '',
+      }))
+      setSaveMessage('Logo uploaded and saved to database successfully.')
     } catch (err: any) {
       alert(err.response?.data?.detail || err.message || 'Failed to upload logo')
     }
@@ -687,6 +736,9 @@ export function Settings() {
   const needsPasswordInput = !authStatus.has_admin_password
   const lightThemes = themes.filter((t) => t.mode === 'light')
   const darkThemes = themes.filter((t) => t.mode === 'dark')
+  const isCloudMode = Boolean(dbStats?.cloud_mode || formData.cloud_mode)
+  const isSqlite = (dbStats?.engine || formData.db_engine || 'sqlite') === 'sqlite'
+  const logoPreviewSrc = formData.logo_data_uri || formData.logo_url
 
   return (
     <div className="space-y-6 max-w-5xl mx-auto pb-12">
@@ -694,7 +746,7 @@ export function Settings() {
         <div>
           <h1 className="text-3xl font-bold text-gray-900 dark:text-white">Settings</h1>
           <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
-            Configure your shop details, 8 color themes, UPI/Razorpay payment QR, Gmail App Password, security, and Google Drive cloud backups
+            Configure your shop details, PDF Color/B&amp;W &amp; Logo defaults, GST-inclusive pricing, UPI/Razorpay payment QR, Gmail, security, and cloud sync
           </p>
         </div>
         {(activeTab === 'business' || activeTab === 'invoicing') && (
@@ -754,7 +806,7 @@ export function Settings() {
           }`}
         >
           <FileText className="w-4 h-4" />
-          Invoicing &amp; Backup
+          Invoicing, PDF &amp; GST
         </button>
         <button
           type="button"
@@ -790,7 +842,7 @@ export function Settings() {
           }`}
         >
           <Database className="w-4 h-4" />
-          Database &amp; Google Drive
+          {isCloudMode ? 'Database & Cloud' : 'Database & Google Drive'}
         </button>
       </div>
 
@@ -903,7 +955,7 @@ export function Settings() {
                 <span className="badge-finalized">Finalized Badge</span>
               </div>
               <p className="text-xs text-gray-500 dark:text-gray-400">
-                Themes save automatically to this PC and can also be switched anytime from the top header palette icon.
+                Themes save automatically to this device and can also be switched anytime from the top header palette icon.
               </p>
             </CardContent>
           </Card>
@@ -917,19 +969,38 @@ export function Settings() {
               <CardTitle>Business Profile</CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="flex items-center gap-4 pb-2">
-                {formData.logo_url ? (
-                  <img src={formData.logo_url} alt="Business Logo" className="w-16 h-16 object-contain rounded-lg border dark:border-gray-700" />
+              <div className="flex flex-wrap items-center gap-4 pb-2">
+                {logoPreviewSrc ? (
+                  <img
+                    src={logoPreviewSrc}
+                    alt="Business Logo"
+                    className={`w-16 h-16 object-contain rounded-lg border dark:border-gray-700 bg-white p-1 ${
+                      formData.pdf_color_mode === 'bw' ? 'grayscale' : ''
+                    }`}
+                  />
                 ) : (
                   <div className="w-16 h-16 rounded-lg bg-gray-100 dark:bg-gray-800 flex items-center justify-center text-xs text-gray-400">
                     No Logo
                   </div>
                 )}
-                <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 text-sm cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800">
-                  <Upload className="w-4 h-4" />
-                  Upload Logo
-                  <input type="file" accept="image/*" className="hidden" onChange={handleLogoUpload} />
-                </label>
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 text-sm cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800">
+                      <Upload className="w-4 h-4" />
+                      Upload Logo
+                      <input type="file" accept="image/*" className="hidden" onChange={handleLogoUpload} />
+                    </label>
+                    {logoPreviewSrc && (
+                      <Button type="button" variant="outline" size="sm" onClick={handleClearLogo} disabled={saving}>
+                        <X className="w-3.5 h-3.5 mr-1 text-red-500" />
+                        Remove Logo
+                      </Button>
+                    )}
+                  </div>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    Stored in your database so your logo works automatically on both Windows Desktop and Vercel Cloud.
+                  </p>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -985,17 +1056,17 @@ export function Settings() {
                 />
                 <p className="text-xs text-gray-500 dark:text-gray-400 flex items-center gap-1.5">
                   <QrCode className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                  Generates a Payment QR popup for you to send to customers before marking paid — never printed inside the Invoice PDF.
+                  Generates a Payment QR popup for live screen scanning (never printed inside the Invoice PDF). For emailed bills above ₹2,000, add Razorpay keys below to generate Payment Links without NPCI&apos;s ₹2,000 gallery cap.
                 </p>
               </div>
 
               <div className="pt-3 border-t dark:border-gray-700 space-y-3">
                 <div>
                   <h4 className="text-sm font-semibold text-gray-900 dark:text-white">
-                    Optional Auto-Paid Gateway (Razorpay Dynamic QR)
+                    Optional Auto-Paid Gateway (Razorpay Dynamic QR &amp; Payment Links)
                   </h4>
                   <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-                    Leave blank to use your free Shop UPI ID with 1-click confirmation. If you enter Razorpay keys below (stored only in your local database), the app auto-polls and marks invoices Paid automatically.
+                    Enables automatic payment verification AND 1-click Payment Links for emailed/WhatsApp bills above ₹2,000 (bypasses NPCI&apos;s gallery QR cap). Keys are stored strictly in your database.
                   </p>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1037,7 +1108,7 @@ export function Settings() {
             </CardHeader>
             <CardContent className="space-y-4">
               <p className="text-xs text-gray-500 dark:text-gray-400">
-                Stored strictly in your local SQLite database (never in code or .env). Create a 16-character App Password in Google Account → Security → 2-Step Verification → App passwords.
+                Stored strictly in your database (never in code or .env). Create a 16-character App Password in Google Account → Security → 2-Step Verification → App passwords.
               </p>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <Input
@@ -1095,6 +1166,118 @@ export function Settings() {
 
       {activeTab === 'invoicing' && (
         <div className="space-y-6">
+          {/* PDF Print Style & Logo Defaults */}
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Printer className="w-5 h-5 text-primary-600" />
+                Invoice PDF Output &amp; Logo Defaults
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <button
+                  type="button"
+                  onClick={() => updateField('pdf_color_mode', 'color')}
+                  className={`text-left p-4 rounded-xl border-2 transition-all ${
+                    formData.pdf_color_mode === 'color'
+                      ? 'border-primary-600 bg-primary-50/50 dark:bg-primary-950/30'
+                      : 'border-gray-200 dark:border-gray-700 hover:border-gray-300'
+                  }`}
+                >
+                  <p className="font-semibold text-sm text-gray-900 dark:text-white">Colorful PDF (Default)</p>
+                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                    Uses your chosen PDF accent color and full-color business logo. Best for email/WhatsApp PDFs and color printers.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => updateField('pdf_color_mode', 'bw')}
+                  className={`text-left p-4 rounded-xl border-2 transition-all ${
+                    formData.pdf_color_mode === 'bw'
+                      ? 'border-gray-900 dark:border-gray-200 bg-gray-100/80 dark:bg-gray-800'
+                      : 'border-gray-200 dark:border-gray-700 hover:border-gray-300'
+                  }`}
+                >
+                  <p className="font-semibold text-sm text-gray-900 dark:text-white">Black &amp; White PDF (B&amp;W Logo)</p>
+                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                    Prints crisp monochrome tables and automatically converts your logo to black &amp; white grayscale for laser/thermal printers.
+                  </p>
+                </button>
+              </div>
+
+              <label className="flex items-center justify-between p-3.5 rounded-lg border border-gray-200 dark:border-gray-700 cursor-pointer">
+                <div className="flex items-start gap-2.5">
+                  <ImageIcon className="w-4 h-4 text-primary-600 mt-0.5 shrink-0" />
+                  <div>
+                    <p className="text-sm font-medium text-gray-900 dark:text-white">Show Business Logo on Invoice &amp; Quotation PDFs</p>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      Turn off if you print on pre-printed shop letterheads (can also be toggled per-invoice before downloading).
+                    </p>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(formData.pdf_show_logo)}
+                  onChange={(e) => updateField('pdf_show_logo', e.target.checked)}
+                  className="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                />
+              </label>
+
+              <div className="max-w-xs">
+                <Input
+                  label="PDF Theme Accent Color (Used in Colorful Mode)"
+                  type="color"
+                  value={formData.pdf_theme_color}
+                  onChange={(e) => updateField('pdf_theme_color', e.target.value)}
+                />
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* GST Inclusive vs Exclusive Defaults */}
+          <Card>
+            <CardHeader>
+              <CardTitle>GST Pricing Mode Defaults (Already Included vs. Add GST)</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <p className="text-xs text-gray-500 dark:text-gray-400">
+                Choose whether your entered prices already include GST by default. You can still override this individually per product or per invoice line item.
+              </p>
+
+              <label className="flex items-center justify-between p-3.5 rounded-lg border border-gray-200 dark:border-gray-700 cursor-pointer">
+                <div>
+                  <p className="text-sm font-medium text-gray-900 dark:text-white">Purchase Price Already Includes GST (Default)</p>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    When checked, net purchase cost is back-calculated (Price ÷ (1 + GST%)) so your profit &amp; margin reports stay exact.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(formData.default_purchase_gst_inclusive)}
+                  onChange={(e) => updateField('default_purchase_gst_inclusive', e.target.checked)}
+                  className="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                />
+              </label>
+
+              <label className="flex items-center justify-between p-3.5 rounded-lg border border-gray-200 dark:border-gray-700 cursor-pointer">
+                <div>
+                  <p className="text-sm font-medium text-gray-900 dark:text-white">Selling Price Already Includes GST (Default)</p>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    When checked, selling ₹1,180 @ 18% GST splits automatically into Taxable ₹1,000.00 + GST ₹180.00 = Total ₹1,180.00.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(formData.default_selling_gst_inclusive)}
+                  onChange={(e) => updateField('default_selling_gst_inclusive', e.target.checked)}
+                  className="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                />
+              </label>
+            </CardContent>
+          </Card>
+
           <Card>
             <CardHeader>
               <CardTitle>Invoicing, Quotations &amp; Tax Defaults</CardTitle>
@@ -1119,7 +1302,6 @@ export function Settings() {
                   ]}
                 />
                 <Input label="Currency Symbol" value={formData.currency_symbol} onChange={(e) => updateField('currency_symbol', e.target.value)} />
-                <Input label="PDF Theme Color" type="color" value={formData.pdf_theme_color} onChange={(e) => updateField('pdf_theme_color', e.target.value)} />
               </div>
               <div>
                 <label className="label">Default Terms &amp; Conditions</label>
@@ -1134,45 +1316,47 @@ export function Settings() {
             </CardContent>
           </Card>
 
-          <Card>
-            <CardHeader>
-              <CardTitle>Automatic Startup Backup Preferences</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <label className="flex items-center justify-between p-3 rounded-lg border border-gray-200 dark:border-gray-700 cursor-pointer">
-                <div>
-                  <p className="text-sm font-medium text-gray-900 dark:text-white">Auto-Backup Database on Startup</p>
-                  <p className="text-xs text-gray-500 dark:text-gray-400">
-                    Automatically creates a snapshot when the app launches if the interval below has passed (keeps the latest 15 snapshots).
-                  </p>
+          {!isCloudMode && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Automatic Startup Backup Preferences (Windows Desktop)</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <label className="flex items-center justify-between p-3 rounded-lg border border-gray-200 dark:border-gray-700 cursor-pointer">
+                  <div>
+                    <p className="text-sm font-medium text-gray-900 dark:text-white">Auto-Backup Database on Startup</p>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      Automatically creates a snapshot when the app launches if the interval below has passed (keeps the latest 15 snapshots).
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(formData.auto_backup_enabled)}
+                    onChange={(e) => updateField('auto_backup_enabled', e.target.checked)}
+                    className="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                  />
+                </label>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <Select
+                    label="Auto Backup Frequency"
+                    value={formData.auto_backup_frequency}
+                    onChange={(e) => updateField('auto_backup_frequency', e.target.value)}
+                    options={[
+                      { value: 'daily', label: 'Daily' },
+                      { value: 'weekly', label: 'Weekly' },
+                      { value: 'monthly', label: 'Monthly' },
+                    ]}
+                  />
+                  <Input
+                    label="Custom Backup Folder"
+                    value={formData.custom_backup_location || ''}
+                    onChange={(e) => updateField('custom_backup_location', e.target.value)}
+                    placeholder="Optional backup directory path"
+                  />
                 </div>
-                <input
-                  type="checkbox"
-                  checked={Boolean(formData.auto_backup_enabled)}
-                  onChange={(e) => updateField('auto_backup_enabled', e.target.checked)}
-                  className="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
-                />
-              </label>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <Select
-                  label="Auto Backup Frequency"
-                  value={formData.auto_backup_frequency}
-                  onChange={(e) => updateField('auto_backup_frequency', e.target.value)}
-                  options={[
-                    { value: 'daily', label: 'Daily' },
-                    { value: 'weekly', label: 'Weekly' },
-                    { value: 'monthly', label: 'Monthly' },
-                  ]}
-                />
-                <Input
-                  label="Custom Backup Folder"
-                  value={formData.custom_backup_location || ''}
-                  onChange={(e) => updateField('custom_backup_location', e.target.value)}
-                  placeholder="Optional backup directory path"
-                />
-              </div>
-            </CardContent>
-          </Card>
+              </CardContent>
+            </Card>
+          )}
         </div>
       )}
 
@@ -1243,7 +1427,7 @@ export function Settings() {
                       )}
                     </div>
                     <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                      Require a password at startup, protect profits &amp; settings, and optionally add a Staff PIN.
+                      Require a password at startup, protect profits &amp; settings, and optionally add a Staff PIN. (Strongly recommended when deployed on Vercel.)
                     </p>
                   </div>
                 </button>
@@ -1261,7 +1445,7 @@ export function Settings() {
               </CardHeader>
               <CardContent className="space-y-3">
                 <p className="text-sm text-amber-800 dark:text-amber-300">
-                  Store this key safely. If you ever forget your Admin password, enter this key on the Login Page to reset it offline:
+                  Store this key safely. If you ever forget your Admin password, enter this key on the Login Page to reset it:
                 </p>
                 <div className="flex flex-wrap items-center gap-3 p-3 rounded-lg bg-white dark:bg-gray-900 border border-amber-200 dark:border-amber-800">
                   <code className="text-lg font-mono font-bold tracking-wider text-gray-900 dark:text-white flex-1">
@@ -1284,7 +1468,7 @@ export function Settings() {
             <>
               <Card>
                 <CardHeader>
-                  <CardTitle>Admin Password &amp; Offline Recovery</CardTitle>
+                  <CardTitle>Admin Password &amp; Recovery</CardTitle>
                 </CardHeader>
                 <CardContent>
                   <form onSubmit={(e) => handleSaveSecurity(e, false)} className="space-y-4">
@@ -1464,131 +1648,150 @@ export function Settings() {
 
       {activeTab === 'database' && (
         <div className="space-y-6">
-          {/* Google Drive (15 GB Free) Cloud Sync Card */}
-          <Card className="border-indigo-200 dark:border-indigo-800/70">
-            <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-              <div>
-                <CardTitle className="flex items-center gap-2">
-                  <Cloud className="w-5 h-5 text-indigo-500" />
-                  Google Drive Cloud Sync &amp; Backup (15 GB Free)
-                </CardTitle>
-                <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                  Uses Google Drive for Desktop on Windows to mirror safe SQLite snapshots across your Shop PC and Home Laptop.
-                </p>
-              </div>
-              <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${
-                cloudStatus?.detected
-                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'
-                  : 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
-              }`}>
-                {cloudStatus?.detected ? 'Google Drive Connected' : 'Drive Folder Not Detected'}
-              </span>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              {cloudStatus?.detected ? (
-                <p className="text-xs text-gray-600 dark:text-gray-300 break-all">
-                  Cloud Sync Folder: <span className="font-mono font-medium">{cloudStatus.cloud_folder}</span>
-                </p>
-              ) : (
-                <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300">
-                  Install <strong>Google Drive for Desktop</strong> (signs into your free 15 GB Google account as <code>G:\My Drive</code>) or enter a custom Drive sync folder path below.
-                </div>
-              )}
-
-              <div className="flex flex-col sm:flex-row gap-3">
-                <div className="flex-1">
-                  <Input
-                    label="Custom Google Drive / Cloud Folder (Optional)"
-                    value={customCloudInput}
-                    onChange={(e) => setCustomCloudInput(e.target.value)}
-                    placeholder="Auto-detected (e.g., G:\My Drive\Scratch Computers Backups)"
-                  />
-                </div>
-                <div className="flex items-end">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={dbBusy}
-                    onClick={() => handleSaveCloudConfig(cloudStatus?.cloud_sync_enabled ?? true, customCloudInput)}
-                  >
-                    Save Folder
-                  </Button>
-                </div>
-              </div>
-
-              <label className="flex items-center justify-between p-3 rounded-lg border border-gray-200 dark:border-gray-700 cursor-pointer">
+          {/* Cloud Mode Banner (Vercel + PostgreSQL) OR Windows Google Drive Sync */}
+          {isCloudMode ? (
+            <Card className="border-emerald-200 dark:border-emerald-800 bg-emerald-50/40 dark:bg-emerald-950/20">
+              <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                 <div>
-                  <p className="text-sm font-medium text-gray-900 dark:text-white">Mirror Local Backups to Google Drive</p>
-                  <p className="text-xs text-gray-500 dark:text-gray-400">
-                    Automatically copies every manual backup into your Google Drive folder (keeps latest 20 snapshots).
+                  <CardTitle className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300">
+                    <Cloud className="w-5 h-5" />
+                    Cloud Deployment Active (Vercel + {(dbStats?.engine || 'PostgreSQL').toUpperCase()})
+                  </CardTitle>
+                  <p className="text-xs text-emerald-700 dark:text-emerald-400 mt-1">
+                    All connected devices share the same live cloud database in real time. Manual Google Drive snapshot push/pull is only needed on offline Windows installations.
                   </p>
                 </div>
-                <input
-                  type="checkbox"
-                  checked={cloudStatus?.cloud_sync_enabled ?? true}
-                  onChange={(e) => handleSaveCloudConfig(e.target.checked)}
-                  className="h-4 w-4 rounded border-gray-300 text-primary-600"
-                />
-              </label>
-
-              <div className="flex flex-wrap gap-3">
-                <Button onClick={handleBackupToGoogleDrive} disabled={dbBusy || !cloudStatus?.detected}>
-                  <CloudUpload className="w-4 h-4 mr-2" />
-                  Push Snapshot to Google Drive
-                </Button>
-                <Button
-                  variant="outline"
-                  onClick={() => handleRestoreFromGoogleDrive()}
-                  disabled={dbBusy || !cloudStatus?.detected || !(cloudStatus?.snapshots?.length)}
-                >
-                  <CloudDownload className="w-4 h-4 mr-2" />
-                  Pull Latest from Google Drive
-                </Button>
-              </div>
-
-              {cloudStatus && cloudStatus.snapshots.length > 0 && (
-                <div className="overflow-x-auto pt-2">
-                  <table className="min-w-full text-sm">
-                    <thead>
-                      <tr className="border-b dark:border-gray-700 text-xs uppercase text-gray-400 text-left">
-                        <th className="py-2 px-3">Google Drive Snapshot</th>
-                        <th className="py-2 px-3">Size</th>
-                        <th className="py-2 px-3">Uploaded</th>
-                        <th className="py-2 px-3 text-right">Action</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y dark:divide-gray-700">
-                      {cloudStatus.snapshots.slice(0, 5).map((snap) => (
-                        <tr key={snap.filename}>
-                          <td className="py-2 px-3 font-mono text-xs text-gray-900 dark:text-white">{snap.filename}</td>
-                          <td className="py-2 px-3 text-gray-600 dark:text-gray-300">{formatBytes(snap.size_bytes)}</td>
-                          <td className="py-2 px-3 text-gray-500 dark:text-gray-400">
-                            {new Date(snap.modified_at).toLocaleString('en-IN')}
-                          </td>
-                          <td className="py-2 px-3 text-right">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              disabled={dbBusy}
-                              onClick={() => handleRestoreFromGoogleDrive(snap.filename)}
-                            >
-                              Restore
-                            </Button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300">
+                  Live Cloud Sync
+                </span>
+              </CardHeader>
+            </Card>
+          ) : (
+            <Card className="border-indigo-200 dark:border-indigo-800/70">
+              <CardHeader className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                <div>
+                  <CardTitle className="flex items-center gap-2">
+                    <Cloud className="w-5 h-5 text-indigo-500" />
+                    Google Drive Cloud Sync &amp; Backup (15 GB Free)
+                  </CardTitle>
+                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                    Uses Google Drive for Desktop on Windows to mirror safe SQLite snapshots across your Shop PC and Home Laptop.
+                  </p>
                 </div>
-              )}
-            </CardContent>
-          </Card>
+                <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${
+                  cloudStatus?.detected
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300'
+                    : 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+                }`}>
+                  {cloudStatus?.detected ? 'Google Drive Connected' : 'Drive Folder Not Detected'}
+                </span>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                {cloudStatus?.detected ? (
+                  <p className="text-xs text-gray-600 dark:text-gray-300 break-all">
+                    Cloud Sync Folder: <span className="font-mono font-medium">{cloudStatus.cloud_folder}</span>
+                  </p>
+                ) : (
+                  <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300">
+                    Install <strong>Google Drive for Desktop</strong> (signs into your free 15 GB Google account as <code>G:\My Drive</code>) or enter a custom Drive sync folder path below.
+                  </div>
+                )}
+
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <div className="flex-1">
+                    <Input
+                      label="Custom Google Drive / Cloud Folder (Optional)"
+                      value={customCloudInput}
+                      onChange={(e) => setCustomCloudInput(e.target.value)}
+                      placeholder="Auto-detected (e.g., G:\My Drive\Scratch Computers Backups)"
+                    />
+                  </div>
+                  <div className="flex items-end">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={dbBusy}
+                      onClick={() => handleSaveCloudConfig(cloudStatus?.cloud_sync_enabled ?? true, customCloudInput)}
+                    >
+                      Save Folder
+                    </Button>
+                  </div>
+                </div>
+
+                <label className="flex items-center justify-between p-3 rounded-lg border border-gray-200 dark:border-gray-700 cursor-pointer">
+                  <div>
+                    <p className="text-sm font-medium text-gray-900 dark:text-white">Mirror Local Backups to Google Drive</p>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      Automatically copies every manual backup into your Google Drive folder (keeps latest 20 snapshots).
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={cloudStatus?.cloud_sync_enabled ?? true}
+                    onChange={(e) => handleSaveCloudConfig(e.target.checked)}
+                    className="h-4 w-4 rounded border-gray-300 text-primary-600"
+                  />
+                </label>
+
+                <div className="flex flex-wrap gap-3">
+                  <Button onClick={handleBackupToGoogleDrive} disabled={dbBusy || !cloudStatus?.detected}>
+                    <CloudUpload className="w-4 h-4 mr-2" />
+                    Push Snapshot to Google Drive
+                  </Button>
+                  <Button
+                    variant="outline"
+                    onClick={() => handleRestoreFromGoogleDrive()}
+                    disabled={dbBusy || !cloudStatus?.detected || !(cloudStatus?.snapshots?.length)}
+                  >
+                    <CloudDownload className="w-4 h-4 mr-2" />
+                    Pull Latest from Google Drive
+                  </Button>
+                </div>
+
+                {cloudStatus && cloudStatus.snapshots.length > 0 && (
+                  <div className="overflow-x-auto pt-2">
+                    <table className="min-w-full text-sm">
+                      <thead>
+                        <tr className="border-b dark:border-gray-700 text-xs uppercase text-gray-400 text-left">
+                          <th className="py-2 px-3">Google Drive Snapshot</th>
+                          <th className="py-2 px-3">Size</th>
+                          <th className="py-2 px-3">Uploaded</th>
+                          <th className="py-2 px-3 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y dark:divide-gray-700">
+                        {cloudStatus.snapshots.slice(0, 5).map((snap) => (
+                          <tr key={snap.filename}>
+                            <td className="py-2 px-3 font-mono text-xs text-gray-900 dark:text-white">{snap.filename}</td>
+                            <td className="py-2 px-3 text-gray-600 dark:text-gray-300">{formatBytes(snap.size_bytes)}</td>
+                            <td className="py-2 px-3 text-gray-500 dark:text-gray-400">
+                              {new Date(snap.modified_at).toLocaleString('en-IN')}
+                            </td>
+                            <td className="py-2 px-3 text-right">
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                disabled={dbBusy}
+                                onClick={() => handleRestoreFromGoogleDrive(snap.filename)}
+                              >
+                                Restore
+                              </Button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          )}
 
           <Card>
             <CardHeader className="flex flex-row items-center justify-between">
               <CardTitle className="flex items-center gap-2">
                 <HardDrive className="w-5 h-5" />
-                Local Database Overview
+                {isCloudMode ? 'Cloud Database Overview' : 'Local Database Overview'}
               </CardTitle>
               <Button variant="outline" size="sm" onClick={fetchDatabaseAndCloud} disabled={dbLoading || dbBusy}>
                 <RefreshCw className={`w-4 h-4 mr-2 ${dbLoading ? 'animate-spin' : ''}`} />
@@ -1608,14 +1811,16 @@ export function Settings() {
                       <p className="text-xl font-bold text-gray-900 dark:text-white">{dbStats.counts.customers}</p>
                     </div>
                     <div className="p-3 rounded-lg bg-gray-50 dark:bg-gray-900/50 border dark:border-gray-700">
-                      <p className="text-xs text-gray-500 dark:text-gray-400">Purchases &amp; Expenses</p>
-                      <p className="text-xl font-bold text-gray-900 dark:text-white">
-                        {dbStats.counts.purchases + dbStats.counts.expenses}
-                      </p>
+                      <p className="text-xs text-gray-500 dark:text-gray-400">Catalog Products</p>
+                      <p className="text-xl font-bold text-gray-900 dark:text-white">{dbStats.counts.catalog_items}</p>
                     </div>
                     <div className="p-3 rounded-lg bg-gray-50 dark:bg-gray-900/50 border dark:border-gray-700">
-                      <p className="text-xs text-gray-500 dark:text-gray-400">Database Size</p>
-                      <p className="text-xl font-bold text-gray-900 dark:text-white">{formatBytes(dbStats.file_size_bytes)}</p>
+                      <p className="text-xs text-gray-500 dark:text-gray-400">
+                        {isSqlite ? 'Database Size' : 'Purchases & Exp.'}
+                      </p>
+                      <p className="text-xl font-bold text-gray-900 dark:text-white">
+                        {isSqlite ? formatBytes(dbStats.file_size_bytes) : (dbStats.counts.purchases + dbStats.counts.expenses)}
+                      </p>
                     </div>
                   </div>
                   <p className="text-xs text-gray-500 dark:text-gray-400 break-all">
@@ -1628,61 +1833,63 @@ export function Settings() {
             </CardContent>
           </Card>
 
-          <Card>
-            <CardHeader>
-              <CardTitle>Local Backup &amp; Restore</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="flex flex-wrap gap-3">
-                <Button onClick={handleManualBackup} disabled={dbBusy}>
-                  <Save className="w-4 h-4 mr-2" />
-                  Create Backup Now
-                </Button>
-                <Button variant="outline" onClick={() => downloadFile('/settings/database/download', 'scratch_computers_backup.db')} disabled={dbBusy}>
-                  <Download className="w-4 h-4 mr-2" />
-                  Download .db File
-                </Button>
-                <label className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-gray-300 dark:border-gray-600 text-sm font-medium cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800">
-                  <Upload className="w-4 h-4" />
-                  Restore from .db
-                  <input type="file" accept=".db,.sqlite,.sqlite3" className="hidden" onChange={handleRestoreUpload} disabled={dbBusy} />
-                </label>
-              </div>
-
-              {dbStats && dbStats.recent_backups.length > 0 && (
-                <div className="overflow-x-auto pt-2">
-                  <table className="min-w-full text-sm">
-                    <thead>
-                      <tr className="border-b dark:border-gray-700 text-xs uppercase text-gray-400 text-left">
-                        <th className="py-2 px-3">Backup File</th>
-                        <th className="py-2 px-3">Type</th>
-                        <th className="py-2 px-3">Size</th>
-                        <th className="py-2 px-3">Status</th>
-                        <th className="py-2 px-3">Created</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y dark:divide-gray-700">
-                      {dbStats.recent_backups.map((b) => (
-                        <tr key={b.id}>
-                          <td className="py-2 px-3 font-mono text-xs text-gray-900 dark:text-white">{b.backup_filename}</td>
-                          <td className="py-2 px-3 capitalize text-gray-600 dark:text-gray-300">{b.backup_type}</td>
-                          <td className="py-2 px-3 text-gray-600 dark:text-gray-300">{formatBytes(b.file_size_bytes)}</td>
-                          <td className="py-2 px-3">
-                            <span className={b.status === 'success' ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-500'}>
-                              {b.status}
-                            </span>
-                          </td>
-                          <td className="py-2 px-3 text-gray-500 dark:text-gray-400">
-                            {new Date(b.created_at).toLocaleString('en-IN')}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+          {!isCloudMode && isSqlite && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Local Backup &amp; Restore</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="flex flex-wrap gap-3">
+                  <Button onClick={handleManualBackup} disabled={dbBusy}>
+                    <Save className="w-4 h-4 mr-2" />
+                    Create Backup Now
+                  </Button>
+                  <Button variant="outline" onClick={() => downloadFile('/settings/database/download', 'scratch_computers_backup.db')} disabled={dbBusy}>
+                    <Download className="w-4 h-4 mr-2" />
+                    Download .db File
+                  </Button>
+                  <label className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-gray-300 dark:border-gray-600 text-sm font-medium cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800">
+                    <Upload className="w-4 h-4" />
+                    Restore from .db
+                    <input type="file" accept=".db,.sqlite,.sqlite3" className="hidden" onChange={handleRestoreUpload} disabled={dbBusy} />
+                  </label>
                 </div>
-              )}
-            </CardContent>
-          </Card>
+
+                {dbStats && dbStats.recent_backups.length > 0 && (
+                  <div className="overflow-x-auto pt-2">
+                    <table className="min-w-full text-sm">
+                      <thead>
+                        <tr className="border-b dark:border-gray-700 text-xs uppercase text-gray-400 text-left">
+                          <th className="py-2 px-3">Backup File</th>
+                          <th className="py-2 px-3">Type</th>
+                          <th className="py-2 px-3">Size</th>
+                          <th className="py-2 px-3">Status</th>
+                          <th className="py-2 px-3">Created</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y dark:divide-gray-700">
+                        {dbStats.recent_backups.map((b) => (
+                          <tr key={b.id}>
+                            <td className="py-2 px-3 font-mono text-xs text-gray-900 dark:text-white">{b.backup_filename}</td>
+                            <td className="py-2 px-3 capitalize text-gray-600 dark:text-gray-300">{b.backup_type}</td>
+                            <td className="py-2 px-3 text-gray-600 dark:text-gray-300">{formatBytes(b.file_size_bytes)}</td>
+                            <td className="py-2 px-3">
+                              <span className={b.status === 'success' ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-500'}>
+                                {b.status}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-gray-500 dark:text-gray-400">
+                              {new Date(b.created_at).toLocaleString('en-IN')}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          )}
 
           <Card className="border-red-200 dark:border-red-900/60 bg-red-50/40 dark:bg-red-950/20">
             <CardHeader>
@@ -1746,15 +1953,17 @@ export function Settings() {
               {RESET_OPTIONS[resetMode].summary}
             </div>
 
-            <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={autoBackupBeforeReset}
-                onChange={(e) => setAutoBackupBeforeReset(e.target.checked)}
-                className="rounded border-gray-300"
-              />
-              Create automatic safety backup before resetting
-            </label>
+            {!isCloudMode && isSqlite && (
+              <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoBackupBeforeReset}
+                  onChange={(e) => setAutoBackupBeforeReset(e.target.checked)}
+                  className="rounded border-gray-300"
+                />
+                Create automatic safety backup before resetting
+              </label>
+            )}
 
             <Input
               label='Type "RESET" to confirm'

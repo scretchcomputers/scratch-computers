@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import shutil
@@ -18,6 +19,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from config import get_runtime_dir, is_vercel_env
 from database import Base, engine, get_db
 from models import (
     BackupLog,
@@ -36,24 +38,39 @@ from models import (
 
 router = APIRouter()
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 SECRET_FIELDS = ("smtp_app_password", "razorpay_key_secret")
 
 BUILTIN_RELEASES: List[Dict[str, Any]] = [
+    {
+        "version": "1.1.0",
+        "tag_name": "v1.1.0",
+        "name": "Scratch Computers v1.1.0 — Invoice PDF, GST-Inclusive & Vercel Cloud",
+        "published_at": "2026-12-13",
+        "is_current": True,
+        "highlights": [
+            "Color vs. Black & White Invoice PDF export (auto-converts logo to crisp grayscale) + Show/Hide Logo toggle",
+            "Warranty unit selector (Months / Years) on products, invoices, and printed PDFs",
+            "Per-item & default GST-Inclusive vs. GST-Exclusive toggles for both Purchase Price and Selling Price",
+            "Separated Rate, Taxable Amount, GST (% & Amount), and Total Amount columns on invoices and PDFs",
+            "NPCI ₹2,000 gallery QR limit protection with 1-click Razorpay Payment Links for emailed bills",
+            "Dual-mode Desktop (SQLite) + Vercel Cloud (PostgreSQL) deployment with database-stored business logo",
+        ],
+    },
     {
         "version": "1.0.0",
         "tag_name": "v1.0.0",
         "name": "Scratch Computers v1.0.0 — Initial Release",
         "published_at": "2026-12-12",
-        "is_current": True,
+        "is_current": False,
         "highlights": [
             "GST-compliant Tax Invoices, Quotations/Estimates, Credit/Debit Notes & 80mm Thermal Receipts",
             "GSTR-1 JSON, GSTR-3B Rule 88A ITC Set-Off, GSTR-2B Reconciliation & Monthly CA ZIP Bundle",
             "Separate Payment QR Popup (Shop UPI QR + optional Razorpay Dynamic QR) & Gmail App Password PDF delivery",
-            "2,282-part PC Hardware Catalog with Bulk Excel/CSV Import, Fast Price Grid, Barcode Labels & PC Build Bundles",
+            "PC Hardware Catalog with Bulk Excel/CSV Import, Fast Price Grid, Barcode Labels & PC Build Bundles",
             "8 Switchable UI Themes (4 Light + 4 Dark), Admin/Staff Lock Screen & Google Drive Cloud Backup Sync",
         ],
-    }
+    },
 ]
 
 
@@ -67,6 +84,8 @@ def _get_sqlite_db_path() -> Optional[str]:
 
 
 def _get_data_dir() -> str:
+    if is_vercel_env():
+        return get_runtime_dir("data")
     db_path = _get_sqlite_db_path()
     if db_path:
         return os.path.dirname(db_path)
@@ -79,7 +98,7 @@ def _get_extra_config_path() -> str:
 
 def _load_extra_config() -> Dict[str, Any]:
     defaults: Dict[str, Any] = {
-        "github_repo": "",
+        "github_repo": "scretchcomputers/scratch-computers",
         "cloud_sync_enabled": True,
         "custom_cloud_dir": "",
         "last_checked_at": None,
@@ -108,6 +127,9 @@ def _save_extra_config(updates: Dict[str, Any]) -> Dict[str, Any]:
 
 def _detect_google_drive_folder() -> Optional[str]:
     """Detect Google Drive for Desktop ('My Drive') on Windows if installed."""
+    if is_vercel_env() or os.name != "nt":
+        return None
+
     cfg = _load_extra_config()
     custom_dir = (cfg.get("custom_cloud_dir") or "").strip()
     if custom_dir:
@@ -115,7 +137,6 @@ def _detect_google_drive_folder() -> Optional[str]:
         return custom_dir
 
     candidates: List[str] = []
-    # Check drive letters D: through Z: for "My Drive"
     for letter in string.ascii_uppercase[3:]:
         my_drive = f"{letter}:\\My Drive"
         if os.path.isdir(my_drive):
@@ -147,7 +168,6 @@ def _mirror_backup_to_cloud(backup_path: str) -> Optional[str]:
     dest_path = os.path.join(cloud_dir, os.path.basename(backup_path))
     shutil.copy2(backup_path, dest_path)
 
-    # Keep latest 20 cloud snapshots
     cloud_files = sorted(
         [
             os.path.join(cloud_dir, f)
@@ -191,6 +211,12 @@ def serialize_settings(settings_obj: BusinessSettings) -> dict:
     data["has_razorpay_secret"] = bool((data.get("razorpay_key_secret") or "").strip())
     data["smtp_app_password"] = ""
     data["razorpay_key_secret"] = ""
+    data["cloud_mode"] = is_vercel_env()
+    data["db_engine"] = engine.url.get_backend_name()
+
+    # On Vercel/Cloud, serve logo directly from DB Data URI so images persist across deployments
+    if data.get("logo_data_uri") and (is_vercel_env() or not data.get("logo_url")):
+        data["logo_url"] = data["logo_data_uri"]
     return data
 
 
@@ -199,6 +225,8 @@ def serialize_model(obj) -> dict:
 
 
 def _get_backup_dir(db: Session) -> str:
+    if is_vercel_env():
+        return get_runtime_dir("backups")
     settings = db.query(BusinessSettings).first()
     if settings and settings.custom_backup_location:
         custom_dir = settings.custom_backup_location.strip()
@@ -213,7 +241,7 @@ def _get_backup_dir(db: Session) -> str:
 def _create_sqlite_backup_file(target_dir: str, prefix: str = "backup") -> str:
     db_path = _get_sqlite_db_path()
     if not db_path or not os.path.exists(db_path):
-        raise HTTPException(status_code=400, detail="SQLite database file not found")
+        raise HTTPException(status_code=400, detail="SQLite database file not found (cloud PostgreSQL handles backups automatically)")
 
     os.makedirs(target_dir, exist_ok=True)
     filename = f"scretch_tech_{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
@@ -233,7 +261,7 @@ def _create_sqlite_backup_file(target_dir: str, prefix: str = "backup") -> str:
 def _restore_sqlite_from_path(source_file: str, db: Session) -> str:
     db_path = _get_sqlite_db_path()
     if not db_path:
-        raise HTTPException(status_code=400, detail="Restore is only supported for SQLite databases")
+        raise HTTPException(status_code=400, detail="Restore is only supported for local SQLite databases")
     if not os.path.exists(source_file) or os.path.getsize(source_file) < 100:
         raise HTTPException(status_code=400, detail="Backup file is missing or invalid")
 
@@ -291,12 +319,23 @@ def update_settings(settings_data: dict, db: Session = Depends(get_db)):
         settings.smtp_app_password = ""
     if settings_data.get("clear_razorpay_secret"):
         settings.razorpay_key_secret = ""
+    if settings_data.get("clear_logo"):
+        settings.logo_url = ""
+        settings.logo_data_uri = ""
+
+    skip_fields = {
+        "id",
+        "has_smtp_password",
+        "has_razorpay_secret",
+        "clear_smtp_password",
+        "clear_razorpay_secret",
+        "clear_logo",
+        "cloud_mode",
+        "db_engine",
+    }
 
     for field, value in settings_data.items():
-        if field.startswith("_") or field in (
-            "id", "has_smtp_password", "has_razorpay_secret",
-            "clear_smtp_password", "clear_razorpay_secret",
-        ):
+        if field.startswith("_") or field in skip_fields:
             continue
         if not hasattr(settings, field):
             continue
@@ -306,6 +345,13 @@ def update_settings(settings_data: dict, db: Session = Depends(get_db)):
                 cleaned = cleaned.replace(" ", "")
             if cleaned:
                 setattr(settings, field, cleaned)
+            continue
+        if field == "pdf_color_mode":
+            mode = str(value or "color").strip().lower()
+            setattr(settings, field, "bw" if mode in ("bw", "b&w", "black_white") else "color")
+            continue
+        if field in ("pdf_show_logo", "default_purchase_gst_inclusive", "default_selling_gst_inclusive", "auto_backup_enabled"):
+            setattr(settings, field, bool(value))
             continue
         setattr(settings, field, value)
 
@@ -366,27 +412,47 @@ def send_test_email(payload: dict, db: Session = Depends(get_db)):
 
 @router.post("/logo-upload", response_model=dict)
 async def upload_logo(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    """Upload business logo."""
-    upload_dir = "./uploads"
-    os.makedirs(upload_dir, exist_ok=True)
+    """Upload business logo and persist as Base64 Data URI in DB (works on both Windows Desktop & Vercel)."""
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded logo file is empty")
+    if len(raw_bytes) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Logo file must be under 2 MB")
 
-    ext = os.path.splitext(file.filename or "")[1]
+    ext = os.path.splitext(file.filename or "")[1].lower() or ".png"
+    mime_map = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }
+    mime_type = file.content_type if (file.content_type and file.content_type.startswith("image/")) else mime_map.get(ext, "image/png")
+    b64_data = base64.b64encode(raw_bytes).decode("ascii")
+    data_uri = f"data:{mime_type};base64,{b64_data}"
+
     filename = f"logo_{uuid.uuid4().hex}{ext}"
-    filepath = os.path.join(upload_dir, filename)
-
-    with open(filepath, "wb") as f:
-        shutil.copyfileobj(file.file, f)
+    if not is_vercel_env():
+        upload_dir = get_runtime_dir("uploads")
+        filepath = os.path.join(upload_dir, filename)
+        with open(filepath, "wb") as f:
+            f.write(raw_bytes)
 
     settings = db.query(BusinessSettings).first()
     if not settings:
         settings = BusinessSettings()
         db.add(settings)
 
-    settings.logo_url = f"/uploads/{filename}"
+    settings.logo_data_uri = data_uri
+    settings.logo_url = data_uri if is_vercel_env() else f"/uploads/{filename}"
     db.commit()
     db.refresh(settings)
 
-    return {"logo_url": settings.logo_url, "filename": filename}
+    return {
+        "logo_url": settings.logo_url,
+        "logo_data_uri": settings.logo_data_uri,
+        "filename": filename,
+    }
 
 
 # --- Google Drive (15 GB Free) Cloud Sync Endpoints ---
@@ -417,6 +483,8 @@ def get_cloud_sync_status():
                 pass
 
     return {
+        "cloud_mode": is_vercel_env(),
+        "db_engine": engine.url.get_backend_name(),
         "detected": bool(cloud_dir),
         "cloud_folder": cloud_dir or "",
         "cloud_sync_enabled": bool(cfg.get("cloud_sync_enabled", True)),
@@ -514,7 +582,7 @@ def check_for_updates(github_repo: Optional[str] = None):
             api_url,
             headers={
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "Scratch-Computers-Updater/1.0",
+                "User-Agent": "Scratch-Computers-Updater/1.1",
             },
         )
         try:
@@ -559,6 +627,7 @@ def check_for_updates(github_repo: Optional[str] = None):
 
     return {
         "current_version": APP_VERSION,
+        "cloud_mode": is_vercel_env(),
         "github_repo": repo,
         "last_checked_at": _load_extra_config().get("last_checked_at"),
         "update_available": update_available,
@@ -571,6 +640,9 @@ def check_for_updates(github_repo: Optional[str] = None):
 @router.post("/updates/install", response_model=dict)
 def download_and_launch_update(payload: dict):
     """Download the latest Windows Setup .exe from GitHub Releases and launch the installer."""
+    if is_vercel_env():
+        raise HTTPException(status_code=400, detail="Cloud web deployments update automatically on Vercel.")
+
     download_url = (payload.get("download_url") or "").strip()
     asset_name = (payload.get("asset_name") or "Scratch_Computers_Update_Setup.exe").strip()
     if not download_url.startswith("https://") or not asset_name.lower().endswith(".exe"):
@@ -583,7 +655,7 @@ def download_and_launch_update(payload: dict):
 
     req = urllib.request.Request(
         download_url,
-        headers={"User-Agent": "Scratch-Computers-Updater/1.0"},
+        headers={"User-Agent": "Scratch-Computers-Updater/1.1"},
     )
     try:
         with urllib.request.urlopen(req, timeout=120) as resp, open(installer_path, "wb") as out:
@@ -617,7 +689,8 @@ def get_database_stats(db: Session = Depends(get_db)):
 
     return {
         "engine": engine.url.get_backend_name(),
-        "database_path": db_path or str(engine.url),
+        "cloud_mode": is_vercel_env(),
+        "database_path": db_path or "Managed Cloud PostgreSQL",
         "file_size_bytes": file_size_bytes,
         "counts": {
             "customers": db.query(Customer).count(),
@@ -671,7 +744,7 @@ def create_manual_backup(db: Session = Depends(get_db)):
 @router.get("/database/download", response_class=FileResponse)
 def download_database_backup(db: Session = Depends(get_db)):
     """Create a snapshot of the SQLite database and download it."""
-    temp_dir = os.path.abspath("./backups")
+    temp_dir = get_runtime_dir("backups")
     snapshot_path = _create_sqlite_backup_file(temp_dir, prefix="download")
     return FileResponse(
         snapshot_path,

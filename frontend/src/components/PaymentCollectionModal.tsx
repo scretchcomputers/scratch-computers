@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import {
   QrCode, CheckCircle2, Copy, Check, Download, Mail,
-  MessageCircle, Send, RefreshCw, AlertCircle, CreditCard
+  MessageCircle, Send, RefreshCw, AlertCircle, CreditCard,
+  Link2, AlertTriangle, Printer, Image as ImageIcon
 } from 'lucide-react'
 import api from '../lib/api'
 import { formatCurrency, normalizePhoneForWhatsApp } from '../lib/utils'
@@ -27,6 +28,8 @@ interface PaymentCollectionModalProps {
   onClose: () => void
   invoice: InvoiceSummary
   businessName?: string
+  defaultPdfColorMode?: 'color' | 'bw'
+  defaultPdfShowLogo?: boolean
   onUpdated: () => void | Promise<void>
 }
 
@@ -40,6 +43,9 @@ interface QrPayload {
   qr_svg?: string
   razorpay_qr_id?: string
   image_url?: string
+  payment_link_url?: string
+  exceeds_gallery_upi_limit?: boolean
+  has_razorpay?: boolean
   auto_polling?: boolean
 }
 
@@ -83,6 +89,8 @@ export function PaymentCollectionModal({
   onClose,
   invoice,
   businessName = 'Scratch Computers',
+  defaultPdfColorMode = 'color',
+  defaultPdfShowLogo = true,
   onUpdated,
 }: PaymentCollectionModalProps) {
   const [loadingQr, setLoadingQr] = useState(false)
@@ -90,8 +98,16 @@ export function PaymentCollectionModal({
   const [qrPngUrl, setQrPngUrl] = useState<string>('')
   const [qrError, setQrError] = useState<string | null>(null)
 
+  const [paymentLinkUrl, setPaymentLinkUrl] = useState<string>('')
+  const [creatingLink, setCreatingLink] = useState(false)
+  const [copiedLink, setCopiedLink] = useState(false)
+
   const [isPaid, setIsPaid] = useState(false)
   const [copiedQr, setCopiedQr] = useState(false)
+
+  // PDF delivery options (Color vs B&W + Logo On/Off)
+  const [pdfColorMode, setPdfColorMode] = useState<'color' | 'bw'>(defaultPdfColorMode)
+  const [pdfShowLogo, setPdfShowLogo] = useState<boolean>(defaultPdfShowLogo)
 
   // Manual payment confirmation state
   const [payAmount, setPayAmount] = useState('')
@@ -106,12 +122,18 @@ export function PaymentCollectionModal({
   const [sendFeedback, setSendFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
 
   useEffect(() => {
+    setPdfColorMode(defaultPdfColorMode)
+    setPdfShowLogo(defaultPdfShowLogo)
+  }, [defaultPdfColorMode, defaultPdfShowLogo, isOpen])
+
+  useEffect(() => {
     if (!isOpen) return
     setTargetEmail(invoice.customer_email || '')
     setTargetMobile(invoice.customer_mobile || '')
     setSendFeedback(null)
     setQrError(null)
     setPayRef('')
+    setPaymentLinkUrl('')
 
     const due = invoice.outstanding_amount > 0
       ? invoice.outstanding_amount
@@ -126,11 +148,15 @@ export function PaymentCollectionModal({
     }
   }, [isOpen, invoice.id, invoice.status, invoice.outstanding_amount])
 
-  // Auto-poll Razorpay Dynamic QR status every 4 seconds when active
+  // Auto-poll Razorpay Dynamic QR or Payment Link status every 4 seconds when active
   useEffect(() => {
-    if (!isOpen || isPaid || !qrData || qrData.mode !== 'razorpay' || !qrData.auto_polling) {
-      return
-    }
+    const shouldPoll = Boolean(
+      isOpen &&
+      !isPaid &&
+      ((qrData?.mode === 'razorpay' && qrData?.auto_polling) || Boolean(paymentLinkUrl))
+    )
+    if (!shouldPoll) return
+
     const timer = window.setInterval(async () => {
       try {
         const res = await api.get(`/invoices/${invoice.id}/payment-qr/status`)
@@ -148,7 +174,7 @@ export function PaymentCollectionModal({
     }, 4000)
 
     return () => window.clearInterval(timer)
-  }, [isOpen, isPaid, qrData, invoice.id])
+  }, [isOpen, isPaid, qrData, paymentLinkUrl, invoice.id])
 
   const loadPaymentQr = async (mode: 'auto' | 'upi' = 'auto') => {
     try {
@@ -158,6 +184,9 @@ export function PaymentCollectionModal({
       const res = await api.post(`/invoices/${invoice.id}/payment-qr`, { mode })
       const payload: QrPayload = res.data
       setQrData(payload)
+      if (payload.payment_link_url) {
+        setPaymentLinkUrl(payload.payment_link_url)
+      }
 
       if (payload.paid || payload.mode === 'paid') {
         setIsPaid(true)
@@ -174,6 +203,35 @@ export function PaymentCollectionModal({
     } finally {
       setLoadingQr(false)
     }
+  }
+
+  const handleGeneratePaymentLink = async () => {
+    try {
+      setCreatingLink(true)
+      setSendFeedback(null)
+      const res = await api.post(`/invoices/${invoice.id}/payment-link`)
+      if (res.data?.payment_link_url) {
+        setPaymentLinkUrl(res.data.payment_link_url)
+        setSendFeedback({
+          type: 'ok',
+          text: 'Razorpay Payment Link created! Customers can pay any amount above ₹2,000 via UPI, Cards, or NetBanking.',
+        })
+      }
+    } catch (err: any) {
+      setSendFeedback({
+        type: 'err',
+        text: err.response?.data?.detail || err.message || 'Could not create Razorpay Payment Link',
+      })
+    } finally {
+      setCreatingLink(false)
+    }
+  }
+
+  const handleCopyPaymentLink = async () => {
+    if (!paymentLinkUrl) return
+    await navigator.clipboard.writeText(paymentLinkUrl).catch(() => {})
+    setCopiedLink(true)
+    setTimeout(() => setCopiedLink(false), 2500)
   }
 
   const handleCopyQrImage = async () => {
@@ -226,18 +284,24 @@ export function PaymentCollectionModal({
       '',
       `Payment request from *${businessName}* for *${invoice.invoice_number}*.`,
       `Amount Payable: *${formatCurrency(amountDue)}*`,
-      qrData?.upi_id ? `UPI ID: *${qrData.upi_id}*` : '',
-      qrData?.image_url ? `Payment QR Link: ${qrData.image_url}` : '',
+      paymentLinkUrl ? `Direct Payment Link (UPI / Cards / NetBanking — No ₹2,000 limit): ${paymentLinkUrl}` : '',
+      qrData?.upi_id ? `Shop UPI ID: *${qrData.upi_id}*` : '',
+      !paymentLinkUrl && amountDue > 2000
+        ? 'Note: Per NPCI rules, gallery QR scans are capped at ₹2,000. Please pay directly to the UPI ID above or scan from another screen.'
+        : '',
+      qrData?.image_url && !paymentLinkUrl ? `Payment QR Link: ${qrData.image_url}` : '',
       '',
-      'Please scan and pay. Once paid, we will send your Tax Invoice.',
+      'Once paid, we will send your clean GST Tax Invoice.',
     ].filter(Boolean)
 
     window.open(`https://wa.me/${phone}?text=${encodeURIComponent(lines.join('\n'))}`, '_blank', 'noreferrer')
     setSendFeedback({
       type: 'ok',
-      text: copied
-        ? 'WhatsApp opened and QR image copied to clipboard — press Ctrl+V in the chat to paste the QR!'
-        : 'WhatsApp opened with payment details. Attach the downloaded QR image if needed.',
+      text: paymentLinkUrl
+        ? 'WhatsApp opened with your direct Payment Link (no ₹2,000 limit)!'
+        : copied
+          ? 'WhatsApp opened and QR image copied to clipboard — press Ctrl+V in chat to paste!'
+          : 'WhatsApp opened with payment details.',
     })
   }
 
@@ -255,6 +319,8 @@ export function PaymentCollectionModal({
         mode,
         to_email: email,
         qr_png_base64: mode === 'qr' ? qrPngUrl : undefined,
+        color_mode: mode === 'invoice' ? pdfColorMode : undefined,
+        show_logo: mode === 'invoice' ? pdfShowLogo : undefined,
       })
       setSendFeedback({ type: 'ok', text: res.data?.message || `Email sent to ${email}` })
     } catch (err: any) {
@@ -306,11 +372,13 @@ export function PaymentCollectionModal({
 
   const downloadCleanInvoicePdf = async () => {
     try {
-      const res = await api.get(`/reports/invoice/${invoice.id}/pdf`, { responseType: 'blob' })
+      const qs = `?color_mode=${pdfColorMode}&show_logo=${pdfShowLogo}`
+      const res = await api.get(`/reports/invoice/${invoice.id}/pdf${qs}`, { responseType: 'blob' })
       const url = window.URL.createObjectURL(res.data)
       const a = document.createElement('a')
       a.href = url
-      a.download = `Invoice_${invoice.invoice_number}.pdf`
+      const suffix = pdfColorMode === 'bw' ? '_BW' : ''
+      a.download = `Invoice_${invoice.invoice_number}${suffix}.pdf`
       document.body.appendChild(a)
       a.click()
       a.remove()
@@ -334,7 +402,7 @@ export function PaymentCollectionModal({
       `Thank you! Payment received for Tax Invoice *${invoice.invoice_number}* (${formatCurrency(invoice.grand_total)}).`,
       `Status: *PAID*`,
       '',
-      `We have downloaded your clean Invoice PDF and attached/prepared it for you. Thank you for shopping with *${businessName}*!`,
+      `We have downloaded your clean Invoice PDF and prepared it for you. Thank you for shopping with *${businessName}*!`,
     ]
     window.open(`https://wa.me/${phone}?text=${encodeURIComponent(lines.join('\n'))}`, '_blank', 'noreferrer')
     setSendFeedback({
@@ -356,6 +424,8 @@ export function PaymentCollectionModal({
     await handleSendEmail('invoice')
     await handleSendWhatsAppInvoice()
   }
+
+  const exceedsGalleryLimit = Boolean(qrData?.exceeds_gallery_upi_limit || (qrData && qrData.amount_due > 2000))
 
   return (
     <Modal
@@ -382,9 +452,54 @@ export function PaymentCollectionModal({
           </div>
         )}
 
-        {/* Step 1: Collect Payment via QR (Not embedded on Invoice PDF) */}
+        {/* Step 1: Collect Payment via QR & Payment Link (Not embedded on Invoice PDF) */}
         {!isPaid && (
-          <div className="space-y-5">
+          <div className="space-y-4">
+            {exceedsGalleryLimit && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1.5 flex-1">
+                  <p>
+                    <strong>Amount exceeds ₹2,000 (NPCI Gallery Scan Limit):</strong> Live camera scanning from your screen works up to ₹1,00,000, but scanning an emailed/shared QR image from a phone gallery is capped at ₹2,000 by NPCI.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {qrData?.has_razorpay && !paymentLinkUrl && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={handleGeneratePaymentLink}
+                        disabled={creatingLink}
+                        className="bg-amber-600 hover:bg-amber-700 text-white"
+                      >
+                        <Link2 className="w-3.5 h-3.5 mr-1.5" />
+                        {creatingLink ? 'Creating Link...' : 'Generate Payment Link (No ₹2,000 Cap)'}
+                      </Button>
+                    )}
+                    {paymentLinkUrl && (
+                      <div className="flex items-center gap-2 bg-white dark:bg-gray-800 px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700">
+                        <span className="font-mono text-[11px] text-indigo-700 dark:text-indigo-300 truncate max-w-[240px]">
+                          {paymentLinkUrl}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleCopyPaymentLink}
+                          className="text-xs font-semibold text-indigo-600 hover:underline flex items-center gap-1"
+                        >
+                          {copiedLink ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                          {copiedLink ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                    )}
+                    {!qrData?.has_razorpay && (
+                      <span className="text-[11px] text-amber-800 dark:text-amber-300">
+                        Email/WhatsApp requests will automatically include your Shop UPI ID &amp; Bank IMPS/NEFT details so customers can pay the full amount. (Or add Razorpay keys in Settings for 1-click Payment Links.)
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-start">
               {/* Left: QR Display */}
               <div className="p-4 rounded-xl border dark:border-gray-700 bg-gray-50 dark:bg-gray-900/40 flex flex-col items-center text-center space-y-3">
@@ -405,7 +520,7 @@ export function PaymentCollectionModal({
                   <>
                     <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
                       <QrCode className="w-4 h-4" />
-                      {qrData.mode === 'razorpay' ? 'Razorpay Dynamic QR (Auto-Verify)' : 'Shop UPI QR'}
+                      {qrData.mode === 'razorpay' ? 'Razorpay Dynamic QR (Auto-Verify)' : 'Shop UPI QR (Live Screen Scan)'}
                     </div>
 
                     <div className="p-3 bg-white rounded-xl border shadow-sm">
@@ -428,10 +543,10 @@ export function PaymentCollectionModal({
                       {qrData.upi_id && (
                         <p className="text-xs text-gray-500 dark:text-gray-400">UPI: {qrData.upi_id}</p>
                       )}
-                      {qrData.mode === 'razorpay' && qrData.auto_polling && (
+                      {((qrData.mode === 'razorpay' && qrData.auto_polling) || Boolean(paymentLinkUrl)) && (
                         <p className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center justify-center gap-1.5 mt-1">
                           <RefreshCw className="w-3 h-3 animate-spin" />
-                          Auto-checking payment every 4s...
+                          Auto-checking Razorpay payment every 4s...
                         </p>
                       )}
                     </div>
@@ -455,11 +570,11 @@ export function PaymentCollectionModal({
                 ) : null}
               </div>
 
-              {/* Right: Send QR to Customer + Mark Paid */}
+              {/* Right: Send Payment Request to Customer + Mark Paid */}
               <div className="space-y-4">
                 <div className="p-4 rounded-xl border dark:border-gray-700 space-y-3">
                   <h4 className="text-sm font-semibold text-gray-900 dark:text-white">
-                    1. Send Payment QR to {invoice.customer_name}
+                    1. Send Payment Request to {invoice.customer_name}
                   </h4>
                   <div className="grid grid-cols-1 gap-2.5">
                     <Input
@@ -485,7 +600,7 @@ export function PaymentCollectionModal({
                       className="bg-emerald-600 hover:bg-emerald-700 text-white"
                     >
                       <MessageCircle className="w-3.5 h-3.5 mr-1.5" />
-                      Send QR on WhatsApp
+                      {paymentLinkUrl ? 'Send Link on WhatsApp' : 'Send QR on WhatsApp'}
                     </Button>
                     <Button
                       type="button"
@@ -495,7 +610,7 @@ export function PaymentCollectionModal({
                       onClick={() => handleSendEmail('qr')}
                     >
                       <Mail className="w-3.5 h-3.5 mr-1.5" />
-                      {sendingEmail ? 'Sending...' : 'Email QR'}
+                      {sendingEmail ? 'Sending...' : 'Email Payment Request'}
                     </Button>
                   </div>
                 </div>
@@ -547,10 +662,10 @@ export function PaymentCollectionModal({
           </div>
         )}
 
-        {/* Step 2: Paid Status & Send Clean Invoice (No QR on PDF) */}
+        {/* Step 2: Paid Status & Send Clean Invoice (With Color/B&W + Logo toggles) */}
         {isPaid && (
           <div className="space-y-5">
-            <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between gap-4">
+            <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-center gap-3">
                 <div className="p-2.5 rounded-full bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300">
                   <CheckCircle2 className="w-6 h-6" />
@@ -566,8 +681,51 @@ export function PaymentCollectionModal({
               </div>
               <Button variant="outline" size="sm" onClick={downloadCleanInvoicePdf}>
                 <Download className="w-4 h-4 mr-1.5" />
-                PDF
+                Download PDF
               </Button>
+            </div>
+
+            {/* PDF Output Options (Color/B&W + Logo) */}
+            <div className="p-3 rounded-xl border dark:border-gray-700 bg-gray-50 dark:bg-gray-900/40 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs font-medium text-gray-700 dark:text-gray-300">
+                <Printer className="w-4 h-4 text-primary-600" />
+                <span>PDF Style:</span>
+                <div className="inline-flex rounded-lg border dark:border-gray-700 overflow-hidden bg-white dark:bg-gray-800">
+                  <button
+                    type="button"
+                    onClick={() => setPdfColorMode('color')}
+                    className={`px-2.5 py-1 text-xs font-medium transition-colors ${
+                      pdfColorMode === 'color'
+                        ? 'bg-primary-600 text-white'
+                        : 'text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700'
+                    }`}
+                  >
+                    Color
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPdfColorMode('bw')}
+                    className={`px-2.5 py-1 text-xs font-medium transition-colors ${
+                      pdfColorMode === 'bw'
+                        ? 'bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900'
+                        : 'text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700'
+                    }`}
+                  >
+                    Black &amp; White
+                  </button>
+                </div>
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-gray-700 dark:text-gray-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={pdfShowLogo}
+                  onChange={(e) => setPdfShowLogo(e.target.checked)}
+                  className="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                />
+                <ImageIcon className="w-3.5 h-3.5" />
+                <span>Include Logo {pdfColorMode === 'bw' ? '(B&W Grayscale)' : ''}</span>
+              </label>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

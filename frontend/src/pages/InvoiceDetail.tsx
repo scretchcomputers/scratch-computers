@@ -3,7 +3,7 @@ import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   ArrowLeft, Download, CheckCircle2, AlertCircle,
   Trash2, Printer, CreditCard, Eye, EyeOff, FilePlus2,
-  Receipt, FileJson, ArrowRightLeft, QrCode, Send
+  Receipt, FileJson, ArrowRightLeft, QrCode, Send, Image as ImageIcon
 } from 'lucide-react'
 import { Button } from '../components/ui/Button'
 import { Card } from '../components/ui/Card'
@@ -21,15 +21,21 @@ interface InvoiceItem {
   hsn_sac?: string
   serial_number?: string
   warranty_months?: number
+  warranty_unit?: 'months' | 'years' | string
   quantity: number
   unit: string
   purchase_price: number
   selling_price: number
+  purchase_gst_inclusive?: boolean
+  selling_gst_inclusive?: boolean
   gst_rate: number
   supply_nature?: string
   amount: number
+  cgst_rate?: number
   cgst_amount: number
+  sgst_rate?: number
   sgst_amount: number
+  igst_rate?: number
   igst_amount: number
   total_tax: number
   total_amount: number
@@ -97,6 +103,17 @@ function formatDateValue(value?: string) {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString('en-IN')
 }
 
+function formatWarranty(months?: number, unit?: string) {
+  const m = Number(months || 0)
+  if (m <= 0) return ''
+  if ((unit || 'months').toLowerCase() === 'years') {
+    const yrs = m / 12
+    const formatted = Number.isInteger(yrs) ? String(yrs) : yrs.toFixed(1).replace(/\.0$/, '')
+    return `${formatted} ${yrs === 1 ? 'Year' : 'Years'}`
+  }
+  return `${m} ${m === 1 ? 'Month' : 'Months'}`
+}
+
 function getStatusBadge(status: string) {
   switch (status) {
     case 'Paid':
@@ -106,7 +123,7 @@ function getStatusBadge(status: string) {
     case 'Partially Paid':
       return 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400'
     case 'Converted':
-      return 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/30 dark:text-indigo-300'
+      return 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-300'
     case 'Overdue':
     case 'Cancelled':
       return 'bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-400'
@@ -124,6 +141,9 @@ export function InvoiceDetail() {
   const [items, setItems] = useState<InvoiceItem[]>([])
   const [notesList, setNotesList] = useState<CreditDebitNoteItem[]>([])
   const [businessName, setBusinessName] = useState('Scratch Computers')
+  const [businessLogoUrl, setBusinessLogoUrl] = useState('')
+  const [pdfColorMode, setPdfColorMode] = useState<'color' | 'bw'>('color')
+  const [pdfShowLogo, setPdfShowLogo] = useState<boolean>(true)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [actionLoading, setActionLoading] = useState(false)
@@ -150,6 +170,15 @@ export function InvoiceDetail() {
       .then((res) => {
         if (res.data?.business_name) {
           setBusinessName(res.data.business_name)
+        }
+        if (res.data?.logo_data_uri || res.data?.logo_url) {
+          setBusinessLogoUrl(res.data.logo_data_uri || res.data.logo_url)
+        }
+        if (res.data?.pdf_color_mode) {
+          setPdfColorMode(res.data.pdf_color_mode === 'bw' ? 'bw' : 'color')
+        }
+        if (typeof res.data?.pdf_show_logo === 'boolean') {
+          setPdfShowLogo(res.data.pdf_show_logo)
         }
       })
       .catch(() => {})
@@ -315,9 +344,11 @@ export function InvoiceDetail() {
   const internalVisible = isAdmin && showInternal
   const filePrefix = isQuotation ? 'Quotation' : 'Invoice'
   const isPaid = invoice.status === 'Paid'
+  const pdfQuery = `?color_mode=${pdfColorMode}&show_logo=${pdfShowLogo}`
+  const pdfSuffix = pdfColorMode === 'bw' ? '_BW' : ''
 
   return (
-    <div className="space-y-6 max-w-5xl mx-auto pb-12">
+    <div className="space-y-5 max-w-6xl mx-auto pb-12">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 print:hidden">
         <Button variant="outline" onClick={() => navigate('/invoices')}>
           <ArrowLeft className="w-4 h-4 mr-2" /> Back to Invoices
@@ -340,9 +371,15 @@ export function InvoiceDetail() {
           )}
           <Button
             variant="outline"
-            onClick={() => downloadReport(`/reports/invoice/${invoice.id}/pdf`, `${filePrefix}_${invoice.invoice_number}.pdf`)}
+            onClick={() =>
+              downloadReport(
+                `/reports/invoice/${invoice.id}/pdf${pdfQuery}`,
+                `${filePrefix}_${invoice.invoice_number}${pdfSuffix}.pdf`
+              )
+            }
           >
-            <Download className="w-4 h-4 mr-2" /> {isQuotation ? 'Quote PDF' : 'Customer PDF'}
+            <Download className="w-4 h-4 mr-2" />
+            {isQuotation ? 'Quote PDF' : 'Customer PDF'} ({pdfColorMode === 'bw' ? 'B&W' : 'Color'})
           </Button>
           {!isQuotation && (
             <Button
@@ -398,9 +435,67 @@ export function InvoiceDetail() {
         </div>
       </div>
 
-      <Card className="p-8 sm:p-12 space-y-8 bg-white dark:bg-gray-800 border shadow-sm">
+      {/* PDF & Print Options Bar (Color vs B&W + Show/Hide Logo) */}
+      <div className="print:hidden flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-gray-50 dark:bg-gray-800/70 border dark:border-gray-700 text-xs">
+        <div className="flex items-center gap-3 flex-wrap">
+          <span className="font-semibold text-gray-700 dark:text-gray-300 flex items-center gap-1.5">
+            <Printer className="w-3.5 h-3.5 text-primary-600" />
+            PDF / Print Output:
+          </span>
+          <div className="inline-flex rounded-lg border dark:border-gray-600 overflow-hidden bg-white dark:bg-gray-900">
+            <button
+              type="button"
+              onClick={() => setPdfColorMode('color')}
+              className={`px-3 py-1 font-medium transition-colors ${
+                pdfColorMode === 'color'
+                  ? 'bg-primary-600 text-white'
+                  : 'text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700'
+              }`}
+            >
+              Colorful PDF
+            </button>
+            <button
+              type="button"
+              onClick={() => setPdfColorMode('bw')}
+              className={`px-3 py-1 font-medium transition-colors ${
+                pdfColorMode === 'bw'
+                  ? 'bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900'
+                  : 'text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700'
+              }`}
+            >
+              Black &amp; White (B&amp;W Logo)
+            </button>
+          </div>
+          <label className="inline-flex items-center gap-2 font-medium text-gray-700 dark:text-gray-300 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={pdfShowLogo}
+              onChange={(e) => setPdfShowLogo(e.target.checked)}
+              className="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+            />
+            <ImageIcon className="w-3.5 h-3.5" />
+            <span>Show Business Logo</span>
+          </label>
+        </div>
+        <span className="text-gray-500 dark:text-gray-400">
+          Defaults are configurable in Settings → Invoicing
+        </span>
+      </div>
+
+      <Card
+        className={`p-8 sm:p-12 space-y-8 bg-white dark:bg-gray-800 border shadow-sm ${
+          pdfColorMode === 'bw' ? 'grayscale' : ''
+        }`}
+      >
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-6 border-b pb-8 dark:border-gray-700">
-          <div>
+          <div className="space-y-2">
+            {pdfShowLogo && businessLogoUrl && (
+              <img
+                src={businessLogoUrl}
+                alt={businessName}
+                className={`h-11 w-auto object-contain mb-2 ${pdfColorMode === 'bw' ? 'grayscale contrast-125' : ''}`}
+              />
+            )}
             <div className="flex items-center gap-3 flex-wrap">
               <h2 className="text-2xl font-bold text-gray-900 dark:text-white">{invoice.invoice_number}</h2>
               {isQuotation && (
@@ -417,7 +512,7 @@ export function InvoiceDetail() {
                 </span>
               )}
             </div>
-            <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">Date: {formatDateValue(invoice.invoice_date)}</p>
+            <p className="text-sm text-gray-500 dark:text-gray-400">Date: {formatDateValue(invoice.invoice_date)}</p>
           </div>
           <div className="text-right">
             <h3 className="text-lg font-bold text-primary-600 dark:text-primary-400">{businessName}</h3>
@@ -474,54 +569,80 @@ export function InvoiceDetail() {
           </div>
         </div>
 
+        {/* Separated Columns: Rate | Taxable Amt | GST % | GST Amt | Total Amt */}
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b dark:border-gray-700 text-xs font-semibold uppercase text-gray-400">
-                <th className="py-3 px-4">Item / Serial &amp; Warranty</th>
-                <th className="py-3 px-4 text-center">HSN/SAC</th>
-                <th className="py-3 px-4 text-center">Qty</th>
-                <th className="py-3 px-4 text-right">Rate</th>
-                <th className="py-3 px-4 text-right">GST</th>
-                <th className="py-3 px-4 text-right">Total</th>
-                {internalVisible && <th className="py-3 px-4 text-right text-purple-500 print:hidden">Profit (Internal)</th>}
+                <th className="py-3 px-3">Item / Serial &amp; Warranty</th>
+                <th className="py-3 px-3 text-center">HSN/SAC</th>
+                <th className="py-3 px-3 text-center">Qty</th>
+                <th className="py-3 px-3 text-right">Rate</th>
+                <th className="py-3 px-3 text-right">Taxable Amt</th>
+                <th className="py-3 px-3 text-center">GST %</th>
+                <th className="py-3 px-3 text-right">GST Amt</th>
+                <th className="py-3 px-3 text-right">Total Amt</th>
+                {internalVisible && <th className="py-3 px-3 text-right text-purple-500 print:hidden">Profit (Internal)</th>}
               </tr>
             </thead>
             <tbody className="divide-y dark:divide-gray-700 text-sm">
-              {items.map((item) => (
-                <tr key={item.id}>
-                  <td className="py-4 px-4 text-gray-900 dark:text-white font-medium">
-                    <div>
-                      {item.item_name}
-                      {item.supply_nature && item.supply_nature !== 'Taxable' && (
-                        <span className="ml-2 text-xs px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300">
-                          {item.supply_nature.replace('_', ' ')}
-                        </span>
+              {items.map((item) => {
+                const warrantyText = formatWarranty(item.warranty_months, item.warranty_unit)
+                return (
+                  <tr key={item.id}>
+                    <td className="py-3.5 px-3 text-gray-900 dark:text-white font-medium">
+                      <div>
+                        {item.item_name}
+                        {item.supply_nature && item.supply_nature !== 'Taxable' && (
+                          <span className="ml-2 text-xs px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300">
+                            {item.supply_nature.replace('_', ' ')}
+                          </span>
+                        )}
+                      </div>
+                      {(item.serial_number || warrantyText) && (
+                        <p className="text-xs font-normal text-gray-500 dark:text-gray-400 mt-0.5">
+                          {[
+                            item.serial_number ? `S/N: ${item.serial_number}` : '',
+                            warrantyText ? `Warranty: ${warrantyText}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </p>
                       )}
-                    </div>
-                    {(item.serial_number || (item.warranty_months && item.warranty_months > 0)) && (
-                      <p className="text-xs font-normal text-gray-500 dark:text-gray-400 mt-0.5">
-                        {[
-                          item.serial_number ? `S/N: ${item.serial_number}` : '',
-                          item.warranty_months && item.warranty_months > 0 ? `Warranty: ${item.warranty_months} Months` : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </p>
-                    )}
-                  </td>
-                  <td className="py-4 px-4 text-center text-gray-500 dark:text-gray-400">{item.hsn_sac || '—'}</td>
-                  <td className="py-4 px-4 text-center text-gray-600 dark:text-gray-300">{item.quantity} {item.unit}</td>
-                  <td className="py-4 px-4 text-right text-gray-600 dark:text-gray-300">{formatCurrency(item.selling_price ?? 0)}</td>
-                  <td className="py-4 px-4 text-right text-gray-600 dark:text-gray-300">{formatCurrency(item.total_tax ?? 0)} ({item.gst_rate ?? 0}%)</td>
-                  <td className="py-4 px-4 text-right text-gray-900 dark:text-white font-semibold">{formatCurrency(item.total_amount ?? 0)}</td>
-                  {internalVisible && (
-                    <td className="py-4 px-4 text-right text-purple-600 dark:text-purple-400 font-semibold print:hidden">
-                      {formatCurrency(item.item_profit ?? 0)}
                     </td>
-                  )}
-                </tr>
-              ))}
+                    <td className="py-3.5 px-3 text-center text-gray-500 dark:text-gray-400">{item.hsn_sac || '—'}</td>
+                    <td className="py-3.5 px-3 text-center text-gray-600 dark:text-gray-300">{item.quantity} {item.unit}</td>
+                    <td className="py-3.5 px-3 text-right text-gray-600 dark:text-gray-300">
+                      <div>{formatCurrency(item.selling_price ?? 0)}</div>
+                      {item.selling_gst_inclusive && (
+                        <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-medium">Incl. GST</span>
+                      )}
+                    </td>
+                    <td className="py-3.5 px-3 text-right text-gray-700 dark:text-gray-200 font-medium">
+                      {formatCurrency(item.amount ?? 0)}
+                    </td>
+                    <td className="py-3.5 px-3 text-center text-gray-600 dark:text-gray-300">
+                      {item.gst_rate ?? 0}%
+                    </td>
+                    <td className="py-3.5 px-3 text-right text-gray-600 dark:text-gray-300">
+                      <div>{formatCurrency(item.total_tax ?? 0)}</div>
+                      {!invoice.is_interstate && (item.total_tax ?? 0) > 0 && (
+                        <div className="text-[10px] text-gray-400">
+                          C: {formatCurrency(item.cgst_amount ?? 0)} · S: {formatCurrency(item.sgst_amount ?? 0)}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3.5 px-3 text-right text-gray-900 dark:text-white font-semibold">
+                      {formatCurrency(item.total_amount ?? 0)}
+                    </td>
+                    {internalVisible && (
+                      <td className="py-3.5 px-3 text-right text-purple-600 dark:text-purple-400 font-semibold print:hidden">
+                        {formatCurrency(item.item_profit ?? 0)}
+                      </td>
+                    )}
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
         </div>
@@ -603,7 +724,7 @@ export function InvoiceDetail() {
                         <Button
                           variant="outline"
                           size="sm"
-                          onClick={() => downloadReport(`/reports/note/${n.id}/pdf`, `Note_${n.note_number}.pdf`)}
+                          onClick={() => downloadReport(`/reports/note/${n.id}/pdf${pdfQuery}`, `Note_${n.note_number}${pdfSuffix}.pdf`)}
                         >
                           <Download className="w-3.5 h-3.5 mr-1" />
                           PDF
@@ -622,7 +743,7 @@ export function InvoiceDetail() {
             <h4 className="font-semibold text-purple-800 dark:text-purple-300">Internal Cost &amp; Profit Summary (Hidden from Customer PDF/DOCX)</h4>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
               <div>
-                <p className="text-xs text-gray-500">Purchase Cost</p>
+                <p className="text-xs text-gray-500">Net Purchase Cost</p>
                 <p className="font-semibold">{formatCurrency(invoice.total_purchase_cost ?? 0)}</p>
               </div>
               <div>
@@ -656,6 +777,8 @@ export function InvoiceDetail() {
           onClose={() => setShowCollectModal(false)}
           invoice={invoice}
           businessName={businessName}
+          defaultPdfColorMode={pdfColorMode}
+          defaultPdfShowLogo={pdfShowLogo}
           onUpdated={fetchInvoice}
         />
       )}
