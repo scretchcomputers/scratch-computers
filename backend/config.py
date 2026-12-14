@@ -1,9 +1,22 @@
 import os
+import sys
 from pydantic_settings import BaseSettings
 
 
 def is_vercel_env() -> bool:
     return bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
+
+
+def is_frozen_exe() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def get_offline_app_dir() -> str:
+    """Dedicated local folder for offline executable data, isolated from cloud/dev DBs."""
+    base_dir = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    offline_dir = os.path.join(base_dir, "ScratchComputers", "offline_data")
+    os.makedirs(offline_dir, exist_ok=True)
+    return offline_dir
 
 
 class Settings(BaseSettings):
@@ -30,9 +43,11 @@ settings = Settings()
 
 
 def get_runtime_dir(subdir: str) -> str:
-    """Use /tmp on Vercel (read-only filesystem) and local folder on Windows Desktop."""
+    """Use /tmp on Vercel, dedicated LocalAppData folder for offline EXE, and local folder in dev."""
     if is_vercel_env():
         path = os.path.join("/tmp", "scratch_computers", subdir)
+    elif is_frozen_exe():
+        path = os.path.join(get_offline_app_dir(), subdir)
     else:
         path = subdir
     os.makedirs(path, exist_ok=True)
@@ -49,7 +64,11 @@ def get_detected_db_env_keys() -> list[str]:
 
 
 def get_database_url() -> str:
-    """Resolve Neon/Supabase/Vercel POSTGRES_URL or DATABASE_URL, else local SQLite/MySQL."""
+    """Use a dedicated local SQLite DB in offline EXE mode; resolve cloud Postgres on Vercel/server."""
+    if is_frozen_exe() and not is_vercel_env():
+        offline_db_path = os.path.join(get_offline_app_dir(), "scratch_computers_offline.db").replace("\\", "/")
+        return f"sqlite:///{offline_db_path}"
+
     candidate_keys = [
         "DATABASE_URL",
         "POSTGRES_URL",

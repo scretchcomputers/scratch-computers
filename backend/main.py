@@ -1,13 +1,17 @@
 from contextlib import asynccontextmanager
 import datetime
+import logging
 import multiprocessing
 import os
+import socket
 import sqlite3
 import sys
+import threading
+import webbrowser
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from config import get_detected_db_env_keys, get_runtime_dir, is_vercel_env, settings
@@ -25,13 +29,36 @@ from routers import (
     settings as settings_router,
 )
 
-# Ensure writable runtime directories exist (uses /tmp on Vercel, local dirs on Windows)
+# Ensure writable runtime directories exist (uses /tmp on Vercel, LocalAppData when frozen, local dirs in dev)
 REPORTS_DIR = get_runtime_dir("reports")
 BACKUPS_DIR = get_runtime_dir("backups")
 UPLOADS_DIR = get_runtime_dir("uploads")
+LOGS_DIR = get_runtime_dir("logs")
 
 # Initialize database tables and run column migrations on startup
 init_db()
+
+
+def _is_port_available(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+            return True
+        except OSError:
+            return False
+
+
+def _pick_listen_port(host: str = "127.0.0.1") -> int:
+    explicit_port = os.environ.get("BACKEND_PORT") or os.environ.get("PORT")
+    if explicit_port:
+        return int(explicit_port)
+    preferred = 8000
+    if _is_port_available(host, preferred):
+        return preferred
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
 
 
 def run_auto_backup_if_due() -> None:
@@ -58,7 +85,7 @@ def run_auto_backup_if_due() -> None:
             .first()
         )
         if latest and latest.created_at:
-            elapsed = datetime.datetime.utcnow() - latest.created_at
+            elapsed = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - latest.created_at
             if elapsed.total_seconds() < interval_days * 86400:
                 return
 
@@ -114,10 +141,14 @@ def run_auto_backup_if_due() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print(f"[Startup] {settings.APP_NAME} API Server starting...")
+    active_port = getattr(app.state, "listen_port", 8000)
+    print(f"[Startup] {settings.APP_NAME} API Server starting on http://127.0.0.1:{active_port}...")
     print(f"[Startup] Database backend: {engine.url.get_backend_name()}")
     print(f"[Startup] Cloud/Vercel mode: {is_vercel_env()}")
     run_auto_backup_if_due()
+    if getattr(sys, "frozen", False) and not is_vercel_env():
+        url = f"http://127.0.0.1:{active_port}"
+        threading.Timer(1.5, lambda: webbrowser.open(url)).start()
     yield
     print("[Shutdown] Server shutting down gracefully...")
 
@@ -157,7 +188,6 @@ async def enforce_app_lock_middleware(request: Request, call_next):
             role = auth.verify_session_token(sec, token)
             if not role:
                 return JSONResponse(status_code=401, content={"detail": "Application is locked. Please log in."})
-            # Restrict sensitive admin-only endpoints when logged in with Counter Staff PIN
             if role == "staff" and (
                 path.startswith("/api/v1/settings/database")
                 or path.startswith("/api/v1/settings/cloud")
@@ -198,23 +228,71 @@ def health_check():
     }
 
 
+def _get_frontend_dist_dir() -> str | None:
+    candidates = []
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        candidates.append(os.path.join(sys._MEIPASS, "frontend", "dist"))
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates.append(os.path.join(project_root, "frontend", "dist"))
+    for path in candidates:
+        if os.path.isdir(path) and os.path.isfile(os.path.join(path, "index.html")):
+            return path
+    return None
+
+
+FRONTEND_DIST_DIR = _get_frontend_dist_dir()
+
+if FRONTEND_DIST_DIR:
+    assets_dir = os.path.join(FRONTEND_DIST_DIR, "assets")
+    if os.path.isdir(assets_dir):
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_frontend_spa(full_path: str):
+        if full_path.startswith("api/"):
+            return JSONResponse(status_code=404, content={"detail": "Not found"})
+        candidate_file = os.path.abspath(os.path.join(FRONTEND_DIST_DIR, full_path))
+        dist_root = os.path.abspath(FRONTEND_DIST_DIR)
+        if full_path and candidate_file.startswith(dist_root) and os.path.isfile(candidate_file):
+            return FileResponse(candidate_file)
+        return FileResponse(os.path.join(FRONTEND_DIST_DIR, "index.html"))
+
+
+def _configure_frozen_streams_and_logging(logs_dir: str) -> None:
+    """Prevent NoneType.isatty() crashes under --noconsole / windowed execution."""
+    log_path = os.path.join(logs_dir, "backend.log")
+    if sys.stdout is None:
+        sys.stdout = open(log_path, "a", encoding="utf-8", buffering=1)
+    if sys.stderr is None:
+        sys.stderr = sys.stdout
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[logging.FileHandler(log_path, encoding="utf-8")],
+        force=True,
+    )
+
+
 if __name__ == "__main__":
     multiprocessing.freeze_support()
     is_frozen = getattr(sys, "frozen", False)
-    listen_port = int(os.environ.get("BACKEND_PORT") or os.environ.get("PORT") or 8000)
+    host = "127.0.0.1"
+    listen_port = _pick_listen_port(host)
+    app.state.listen_port = listen_port
 
     if is_frozen:
+        _configure_frozen_streams_and_logging(LOGS_DIR)
         uvicorn.run(
             app,
-            host="127.0.0.1",
+            host=host,
             port=listen_port,
             reload=False,
-            log_level="info",
+            log_config=None,
         )
     else:
         uvicorn.run(
             "main:app",
-            host="127.0.0.1",
+            host=host,
             port=listen_port,
             reload=settings.DEBUG,
             log_level="info",

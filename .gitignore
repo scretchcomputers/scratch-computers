@@ -31,3 +31,5 @@ desktop/resources/backend/dist/
 .claude/
 .DS_Store
 Thumbs.db
+dist/
+build/
