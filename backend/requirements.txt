@@ -10,3 +10,4 @@ Pillow>=10.4.0
 openpyxl>=3.1.5
 python-docx>=1.1.2
 python-multipart>=0.0.9
+psycopg2-binary>=2.9.9

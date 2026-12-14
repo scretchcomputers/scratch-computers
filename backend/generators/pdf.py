@@ -502,10 +502,11 @@ def generate_invoice_pdf(
             "Rate",
             "Taxable Amt",
             "GST %",
-            "IGST Amt" if is_interstate else "GST Amt (C+S)",
+            "GST Amt",
             "Total Amt",
         ]
-        col_widths = [7 * mm, 46 * mm, 16 * mm, 13 * mm, 18 * mm, 21 * mm, 12 * mm, 28 * mm, 24 * mm]
+        # Total = 185mm (matches A4 with 28pt left/right margins); widened numeric columns so "Rs. 19700.00" never clips
+        col_widths = [6 * mm, 39 * mm, 15 * mm, 12 * mm, 20 * mm, 22 * mm, 11 * mm, 26 * mm, 25 * mm]
 
         data = [headers]
         for idx, item in enumerate(items, 1):
@@ -514,20 +515,18 @@ def generate_invoice_pdf(
             taxable = float(item.amount or 0.0)
             total = float(getattr(item, "total_amount", 0.0) or 0.0)
             gst_rate = float(getattr(item, "gst_rate", 0.0) or 0.0)
-            cgst_rate = float(getattr(item, "cgst_rate", 0.0) or 0.0)
             cgst_amt = float(getattr(item, "cgst_amount", 0.0) or 0.0)
-            sgst_rate = float(getattr(item, "sgst_rate", 0.0) or 0.0)
             sgst_amt = float(getattr(item, "sgst_amount", 0.0) or 0.0)
             igst_amt = float(getattr(item, "igst_amount", 0.0) or 0.0)
 
-            item_desc = _wrap_item_cell(item, font_reg, 8.0, 10.0, is_bw=is_bw)
+            item_desc = _wrap_item_cell(item, font_reg, 7.5, 9.5, is_bw=is_bw)
             unit_label = (item.unit or "PCS").upper()
 
             if is_interstate:
                 gst_amt_cell = f"{curr}{igst_amt:.2f}"
             else:
                 gst_amt_cell = _wrap_text(
-                    f"C {cgst_rate:g}%: {curr}{cgst_amt:.2f}\nS {sgst_rate:g}%: {curr}{sgst_amt:.2f}",
+                    f"C: {curr}{cgst_amt:.2f}\nS: {curr}{sgst_amt:.2f}",
                     font_reg,
                     7.2,
                     9.0,
@@ -552,7 +551,7 @@ def generate_invoice_pdf(
             ("TEXTCOLOR", (0, 0), (-1, 0), palette["header_text"]),
             ("FONTNAME", (0, 0), (-1, 0), font_bold),
             ("FONTNAME", (0, 1), (-1, -1), font_reg),
-            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("FONTSIZE", (0, 0), (-1, -1), 7.5),
             ("ALIGN", (0, 0), (-1, 0), "CENTER"),
             ("ALIGN", (0, 1), (0, -1), "CENTER"),
             ("ALIGN", (2, 1), (3, -1), "CENTER"),
@@ -560,6 +559,8 @@ def generate_invoice_pdf(
             ("ALIGN", (4, 1), (5, -1), "RIGHT"),
             ("ALIGN", (7, 1), (-1, -1), "RIGHT"),
             ("GRID", (0, 0), (-1, -1), 0.5, palette["grid_color"]),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
             ("TOPPADDING", (0, 0), (-1, -1), 4),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
